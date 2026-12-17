@@ -284,15 +284,16 @@ def chosen_text(paras, output):
     return "\n\n".join(paras[index] for index in picked if index < len(paras))
 
 
-# --- Starting Kokoro --------------------------------------------------------
+# --- Starting the speech servers --------------------------------------------------------
 
 
-def kokoro_healthy(base_url):
-    parts = urllib.parse.urlsplit(base_url)
+def healthy(url):
+    """Whether the server at url's origin answers /health: Kokoro says "healthy", Qwen and Parakeet "ok"."""
+    parts = urllib.parse.urlsplit(url)
     try:
         with urllib.request.urlopen(f"{parts.scheme}://{parts.netloc}/health", timeout=3) as response:
-            return json.load(response).get("status") == "healthy"
-    except (OSError, ValueError):
+            return json.load(response).get("status") in ("healthy", "ok")
+    except (OSError, ValueError, AttributeError):
         return False
 
 
@@ -315,39 +316,128 @@ def gpu_image():
     return f"ghcr.io/remsky/kokoro-fastapi-gpu:{tag}"
 
 
-def ensure_kokoro(config):
-    """Start the local Kokoro container when the server isn't answering.
+QWEN_HF = "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main"
+QWEN_MODEL = "qwen-talker-1.7b-customvoice-Q8_0.gguf"
+QWEN_CODEC = "qwen-tokenizer-12hz-Q8_0.gguf"
+PARAKEET_IMAGE = "ghcr.io/achetronic/parakeet:0.12.0-cuda"
 
-    Starts the existing container if there is one, otherwise runs a new one
-    the way the README does, then waits for it to report healthy.
+
+def port(url, default):
+    return urllib.parse.urlsplit(url).port or default
+
+
+def kokoro_service(config):
+    """The Kokoro-FastAPI container; with no image set, the one for this machine's GPU."""
+    return {
+        "name": config["container"], "url": config["baseUrl"], "image": config["image"],
+        "args": ["--gpus", "all", "-p", f"127.0.0.1:{port(config['baseUrl'], 8880)}:8880"],
+        "files": [], "warm_up": None,
+    }
+
+
+def qwen_service(config):
+    """talk-back's qwentts.cpp container, its models in ~/models/qwen3-tts, shared with talk-back."""
+    folder = Path.home() / "models" / "qwen3-tts"
+    return {
+        "name": config["container"], "url": config["baseUrl"], "image": config["image"],
+        "args": [
+            "--gpus", "all", "-p", f"127.0.0.1:{port(config['baseUrl'], 8881)}:8080",
+            "-v", f"{folder}:/models:ro",
+            "-e", f"MODEL_PATH=/models/{QWEN_MODEL}", "-e", f"CODEC_PATH=/models/{QWEN_CODEC}",
+            "-e", "TTS_LANG=English", "-e", "MODEL_ALIAS=qwen3-tts",
+        ],
+        "files": [(folder / name, f"{QWEN_HF}/{name}") for name in (QWEN_MODEL, QWEN_CODEC)],
+        "warm_up": lambda: b"".join(synthesize("Hi.", config)),
+    }
+
+
+def parakeet_service(config):
+    """talk-back's Parakeet container, which times Qwen's captions."""
+    return {
+        "name": "parakeet", "url": config["parakeetUrl"], "image": PARAKEET_IMAGE,
+        # 30 s windows cap ONNX Runtime's arena near 3.7 GB; whole long segments grew it past 6 GB.
+        "args": [
+            "--gpus", "all", "-p", f"127.0.0.1:{port(config['parakeetUrl'], 5092)}:5092",
+            "-e", "PARAKEET_WORKERS=1", "-e", "PARAKEET_LONG_AUDIO=true",
+            "-e", "PARAKEET_CHUNK_SECONDS=30", "-e", "PARAKEET_CHUNK_OVERLAP_SECONDS=5",
+        ],
+        "files": [],
+        "warm_up": lambda: segment_starts(bytes(24000), config),  # half a second of silence
+    }
+
+
+def ensure_service(service, config):
+    """Start service's container when its server isn't answering; True when this started it.
+
+    Only a local server is started, and only with autoStart. Missing model files
+    are downloaded first. Then the existing container is started, or a new one
+    run, and it has startTimeout seconds to report healthy.
     """
-    if kokoro_healthy(config["baseUrl"]):
-        return
-    parts = urllib.parse.urlsplit(config["baseUrl"])
-    if not config["autoStart"] or parts.hostname not in ("127.0.0.1", "localhost"):
-        return
-    name = config["container"]
+    if healthy(service["url"]):
+        return False
+    if not config["autoStart"] or urllib.parse.urlsplit(service["url"]).hostname not in ("127.0.0.1", "localhost"):
+        return False
+    name = service["name"]
+    for path, url in service["files"]:
+        if path.is_file() and path.stat().st_size:
+            continue
+        notify("Speak: downloading a model", f"{path.name} for {name}; this can take several minutes.")
+        # To a .part first, so a cut-off download is never taken for the model.
+        part = path.with_name(path.name + ".part")
+        result = subprocess.run(
+            ["curl", "-fsSL", "--create-dirs", "-o", str(part), url], capture_output=True, text=True, check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Downloading {url} failed: {result.stderr.strip()[-300:]}")
+        part.replace(path)
     exists = subprocess.run(
         ["docker", "container", "inspect", name], capture_output=True, check=False,
     ).returncode == 0
     if exists:
         command = ["docker", "start", name]
     else:
-        port = parts.port or 8880
         command = [
             "docker", "run", "-d", "--name", name, "--restart", "unless-stopped",
-            "--gpus", "all", "-p", f"127.0.0.1:{port}:8880", config["image"] or gpu_image(),
+            *service["args"], service["image"] or gpu_image(),
         ]
-    notify("Speak: starting Kokoro", f"{name} isn't running; this can take a minute.")
+    notify(f"Speak: starting {name}", f"{name} isn't running; this can take a minute.")
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise RuntimeError(f"{' '.join(command[:2])} failed: {result.stderr.strip()[-300:]}")
+        raise RuntimeError(f"{' '.join(command[:2])} {name} failed: {result.stderr.strip()[-300:]}")
     deadline = time.monotonic() + config["startTimeout"]
     while time.monotonic() < deadline:
-        if kokoro_healthy(config["baseUrl"]):
-            return
+        if healthy(service["url"]):
+            return True
         time.sleep(1)
-    raise RuntimeError(f"Kokoro didn't become healthy within {config['startTimeout']} seconds.")
+    raise RuntimeError(f"{name} didn't become healthy within {config['startTimeout']} seconds.")
+
+
+def warm_up(service):
+    """Pay a server's slow first request now, while the rewrite starts."""
+    try:
+        service["warm_up"]()
+    except Exception as error:  # noqa: BLE001 - a failed warm-up only costs time
+        print(f"warm-up of {service['name']} failed: {error!r}", file=sys.stderr)
+
+
+def ensure_tts(config):
+    """Start the servers config's engine speaks through, warming up any this started.
+
+    Parakeet only times Qwen's captions: if it won't start, they fall back to a line a block.
+    """
+    if config["engine"] == "kokoro":
+        ensure_service(kokoro_service(config), config)
+        return
+    for service, required in ((qwen_service(config), True), (parakeet_service(config), False)):
+        try:
+            started = ensure_service(service, config)
+        except (OSError, RuntimeError) as error:
+            if required:
+                raise
+            print(f"captions fall back to a line a block: {error!r}", file=sys.stderr)
+            continue
+        if started:
+            threading.Thread(target=warm_up, args=(service,), daemon=True).start()
 
 
 # --- Turning it into speech --------------------------------------------------
@@ -1048,9 +1138,9 @@ def worker_plan(path):
         return
     with preparing("the plan"):
         try:
-            ensure_kokoro(config)
+            ensure_tts(config)
         except (OSError, RuntimeError) as error:
-            notify("Speak: couldn't start Kokoro", str(error))
+            notify("Speak: couldn't start the speech server", str(error))
             return
         if config["rewrite"]:
             notify("Speak: preparing the plan", "It plays once the audio is ready. Press the key again to cancel.")
@@ -1124,9 +1214,9 @@ def prepare_selection(text, cwd, label):
     base = selection_base(cwd, config)
     with preparing(label):
         try:
-            ensure_kokoro(config)
+            ensure_tts(config)
         except (OSError, RuntimeError) as error:
-            notify("Speak: couldn't start Kokoro", str(error))
+            notify("Speak: couldn't start the speech server", str(error))
             return
         notify(f"Speak: preparing {label}", "It plays once the audio is ready. Press the key again to cancel.")
         try:

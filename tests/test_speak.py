@@ -474,7 +474,7 @@ class WorkerPlanTest(unittest.TestCase):
         """Run worker_plan with fakes for Claude, Kokoro and herdr; return the mocks it used."""
         fakes = dict(
             load_config=lambda: self.config,
-            ensure_kokoro=lambda config: None,
+            ensure_tts=lambda config: None,
             synthesize=fake_synthesize,
             synthesize_captioned=fake_captioned,
             rewrite_stream=self.fake_rewrite,
@@ -956,7 +956,7 @@ class WorkerSelectionTest(unittest.TestCase):
         return iter(["The selected part. Said aloud."])
 
     def run_worker(self, **patches):
-        fakes = dict(load_config=lambda: self.config, ensure_kokoro=lambda config: None,
+        fakes = dict(load_config=lambda: self.config, ensure_tts=lambda config: None,
                      synthesize_captioned=fake_captioned, rewrite_stream=self.fake_rewrite)
         fakes.update(patches)
         mocks = {name: mock.DEFAULT for name in ("show_selection", "notify", "show_preparing", "close_preparing")
@@ -1033,14 +1033,14 @@ class WorkerSelectionTest(unittest.TestCase):
         used["show_selection"].assert_not_called()
         self.assertEqual(self.saved(), [])
 
-    def test_kokoro_not_starting_is_reported(self):
+    def test_a_speech_server_not_starting_is_reported(self):
         def fails(config):
             raise RuntimeError("docker start failed")
 
-        used = self.run_worker(ensure_kokoro=fails)
-        self.assertEqual(used["notify"].call_args.args, ("Speak: couldn't start Kokoro", "docker start failed"))
+        used = self.run_worker(ensure_tts=fails)
+        self.assertEqual(used["notify"].call_args.args,
+                         ("Speak: couldn't start the speech server", "docker start failed"))
         self.assertEqual(self.rewrites, [])
-
 
 class WorkerAnswerTest(unittest.TestCase):
     CHOSEN = "First kept paragraph.\n\nSecond kept paragraph."
@@ -1058,7 +1058,7 @@ class WorkerAnswerTest(unittest.TestCase):
         return iter(["Two paragraphs. Said aloud."])
 
     def run_worker(self, path=None, **patches):
-        fakes = dict(load_config=lambda: self.config, ensure_kokoro=lambda config: None,
+        fakes = dict(load_config=lambda: self.config, ensure_tts=lambda config: None,
                      synthesize_captioned=fake_captioned, rewrite_stream=self.fake_rewrite)
         fakes.update(patches)
         mocks = {name: mock.DEFAULT for name in ("show_selection", "notify", "show_preparing", "close_preparing")
@@ -1861,3 +1861,184 @@ class RenderQwenTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EnsureServiceTest(unittest.TestCase):
+    """Ported from talk-back's helper/services.spec.ts."""
+
+    def setUp(self):
+        self.commands = []
+        self.config = dict(speak.DEFAULTS, startTimeout=5)
+        self.service = {"name": "parakeet", "url": "http://127.0.0.1:5092", "image": "img",
+                        "args": ["--gpus", "all"], "files": [], "warm_up": None}
+
+    def ensure(self, health, inspect_code=0, fail=None, **service):
+        """ensure_service with /health answering health in turn, docker inspect exiting
+        inspect_code, and commands named fail exiting 1."""
+        def run(command, **kwargs):
+            self.commands.append(command)
+            if command[0] == "curl" and fail != "curl":
+                Path(command[command.index("-o") + 1]).write_bytes(b"gguf")
+            inspect = command[:3] == ["docker", "container", "inspect"]
+            code = inspect_code if inspect else int(command[0] == fail)
+            return subprocess.CompletedProcess(command, code, stdout="", stderr="boom" if code else "")
+
+        with mock.patch.object(speak, "healthy", side_effect=list(health)), \
+                mock.patch.object(speak.subprocess, "run", run), \
+                mock.patch.object(speak.time, "sleep"), mock.patch.object(speak, "notify"):
+            return speak.ensure_service(dict(self.service, **service), self.config)
+
+    def test_a_healthy_server_is_left_alone(self):
+        self.assertFalse(self.ensure([True]))
+        self.assertEqual(self.commands, [])
+
+    def test_an_existing_container_is_started(self):
+        self.assertTrue(self.ensure([False, False, True]))
+        self.assertEqual(self.commands[-1], ["docker", "start", "parakeet"])
+
+    def test_a_missing_container_is_run(self):
+        self.assertTrue(self.ensure([False, True], inspect_code=1))
+        self.assertEqual(self.commands[-1], ["docker", "run", "-d", "--name", "parakeet", "--restart",
+                                             "unless-stopped", "--gpus", "all", "img"])
+
+    def test_kokoro_without_an_image_gets_the_one_for_the_gpu(self):
+        with mock.patch.object(speak, "gpu_image", return_value="kokoro-img"):
+            self.ensure([False, True], inspect_code=1, image=None)
+        self.assertEqual(self.commands[-1][-1], "kokoro-img")
+
+    def test_missing_model_files_are_downloaded_through_a_part_file_first(self):
+        folder = Path(tempfile.mkdtemp())
+        (folder / "b.gguf").write_bytes(b"already here")
+        files = [(folder / "a.gguf", "http://hf/a.gguf"), (folder / "b.gguf", "http://hf/b.gguf")]
+        self.ensure([False, True], files=files)
+        self.assertEqual(self.commands[0],
+                         ["curl", "-fsSL", "--create-dirs", "-o", str(folder / "a.gguf.part"), "http://hf/a.gguf"])
+        self.assertEqual([c[0] for c in self.commands].count("curl"), 1)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a.gguf", "b.gguf"])
+        self.assertEqual(self.commands[-1], ["docker", "start", "parakeet"])
+
+    def test_a_failed_download_stops_the_start(self):
+        files = [(Path(tempfile.mkdtemp()) / "a.gguf", "http://hf/a.gguf")]
+        with self.assertRaisesRegex(RuntimeError, "Downloading http://hf/a.gguf failed: boom"):
+            self.ensure([False], fail="curl", files=files)
+        self.assertNotIn("docker", [c[0] for c in self.commands])
+
+    def test_a_failed_docker_start_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "docker start parakeet failed: boom"):
+            self.ensure([False], fail="docker")
+
+    def test_it_gives_up_after_the_timeout(self):
+        self.config["startTimeout"] = 0
+        with self.assertRaisesRegex(RuntimeError, "parakeet didn't become healthy within 0 seconds"):
+            self.ensure([False])
+
+    def test_a_remote_server_or_auto_start_off_starts_nothing(self):
+        self.assertFalse(self.ensure([False], url="http://tts.example:5092"))
+        self.config["autoStart"] = False
+        self.assertFalse(self.ensure([False]))
+        self.assertEqual(self.commands, [])
+
+
+class ServicesTest(unittest.TestCase):
+    def test_qwen_runs_like_talk_back_with_its_models_in_home(self):
+        home = Path("/home/someone")
+        with mock.patch.object(speak.Path, "home", return_value=home):
+            service = speak.qwen_service(dict(speak.DEFAULTS))
+        folder = home / "models" / "qwen3-tts"
+        hf = "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main"
+        self.assertEqual((service["name"], service["url"], service["image"]),
+                         ("qwen3-tts", "http://127.0.0.1:8881/v1", speak.DEFAULTS["image"]))
+        self.assertEqual(service["args"], [
+            "--gpus", "all", "-p", "127.0.0.1:8881:8080", "-v", f"{folder}:/models:ro",
+            "-e", "MODEL_PATH=/models/qwen-talker-1.7b-customvoice-Q8_0.gguf",
+            "-e", "CODEC_PATH=/models/qwen-tokenizer-12hz-Q8_0.gguf",
+            "-e", "TTS_LANG=English", "-e", "MODEL_ALIAS=qwen3-tts",
+        ])
+        self.assertEqual(service["files"], [
+            (folder / "qwen-talker-1.7b-customvoice-Q8_0.gguf", f"{hf}/qwen-talker-1.7b-customvoice-Q8_0.gguf"),
+            (folder / "qwen-tokenizer-12hz-Q8_0.gguf", f"{hf}/qwen-tokenizer-12hz-Q8_0.gguf"),
+        ])
+
+    def test_parakeet_runs_like_talk_back(self):
+        service = speak.parakeet_service(dict(speak.DEFAULTS))
+        self.assertEqual((service["name"], service["url"], service["image"], service["files"]),
+                         ("parakeet", "http://127.0.0.1:5092", "ghcr.io/achetronic/parakeet:0.12.0-cuda", []))
+        self.assertEqual(service["args"], [
+            "--gpus", "all", "-p", "127.0.0.1:5092:5092", "-e", "PARAKEET_WORKERS=1",
+            "-e", "PARAKEET_LONG_AUDIO=true", "-e", "PARAKEET_CHUNK_SECONDS=30",
+            "-e", "PARAKEET_CHUNK_OVERLAP_SECONDS=5",
+        ])
+
+    def test_kokoro_runs_as_before(self):
+        service = speak.kokoro_service(dict(KOKORO))
+        self.assertEqual((service["name"], service["image"], service["warm_up"]), ("kokoro-tts", None, None))
+        self.assertEqual(service["args"], ["--gpus", "all", "-p", "127.0.0.1:8880:8880"])
+
+    def test_warming_up_sends_one_tiny_request_to_each(self):
+        spoken, heard = [], []
+
+        def synthesize(text, config, seed=None):
+            spoken.append(text)
+            yield b""
+
+        with mock.patch.multiple(speak, synthesize=synthesize,
+                                 segment_starts=lambda pcm, config: heard.append(len(pcm))):
+            speak.qwen_service(dict(speak.DEFAULTS))["warm_up"]()
+            speak.parakeet_service(dict(speak.DEFAULTS))["warm_up"]()
+        self.assertEqual((spoken, heard), (["Hi."], [24000]))  # half a second of silence
+
+    def test_a_failed_warm_up_is_only_logged(self):
+        def down():
+            raise OSError("connection refused")
+
+        with contextlib.redirect_stderr(io.StringIO()) as note:
+            speak.warm_up({"name": "qwen3-tts", "warm_up": down})
+        self.assertIn("warm-up of qwen3-tts failed", note.getvalue())
+
+    def test_healthy_takes_kokoros_and_qwens_answers(self):
+        def answers(body):
+            with mock.patch.object(speak.urllib.request, "urlopen", return_value=io.BytesIO(body)):
+                return speak.healthy("http://127.0.0.1:8881/v1")
+
+        self.assertTrue(answers(b'{"status": "ok"}'))  # Qwen and Parakeet
+        self.assertTrue(answers(b'{"status": "healthy"}'))  # Kokoro
+        self.assertFalse(answers(b'{"status": "loading"}'))
+        self.assertFalse(answers(b"[]"))
+        self.assertFalse(speak.healthy("http://127.0.0.1:9"))  # nothing listening
+
+
+class EnsureTtsTest(unittest.TestCase):
+    def ensure(self, outcomes, config):
+        """ensure_tts with each service's start giving outcomes[name] (True, False, or an exception
+        to raise); return the services tried and the services warmed up."""
+        tried, warmed = [], []
+
+        def ensure_service(service, config):
+            tried.append(service["name"])
+            if isinstance(outcomes[service["name"]], Exception):
+                raise outcomes[service["name"]]
+            return outcomes[service["name"]]
+
+        def thread(target, args, daemon):
+            return mock.Mock(start=lambda: target(*args))
+
+        with mock.patch.object(speak, "ensure_service", ensure_service), \
+                mock.patch.object(speak, "warm_up", lambda service: warmed.append(service["name"])), \
+                mock.patch.object(speak.threading, "Thread", thread), contextlib.redirect_stderr(io.StringIO()):
+            speak.ensure_tts(config)
+        return tried, warmed
+
+    def test_qwen_and_parakeet_start_and_only_those_started_warm_up(self):
+        self.assertEqual(self.ensure({"qwen3-tts": True, "parakeet": False}, dict(speak.DEFAULTS)),
+                         (["qwen3-tts", "parakeet"], ["qwen3-tts"]))
+
+    def test_parakeet_failing_to_start_doesnt_stop_the_speech(self):
+        tried, _ = self.ensure({"qwen3-tts": False, "parakeet": RuntimeError("no GPU")}, dict(speak.DEFAULTS))
+        self.assertEqual(tried, ["qwen3-tts", "parakeet"])
+
+    def test_qwen_failing_to_start_raises(self):
+        with self.assertRaises(RuntimeError):
+            self.ensure({"qwen3-tts": RuntimeError("docker start failed"), "parakeet": True}, dict(speak.DEFAULTS))
+
+    def test_kokoro_starts_only_kokoro_without_a_warm_up(self):
+        self.assertEqual(self.ensure({"kokoro-tts": True}, dict(KOKORO)), (["kokoro-tts"], []))
