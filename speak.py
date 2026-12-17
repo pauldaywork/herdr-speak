@@ -1216,9 +1216,16 @@ def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=Fal
     lyrics = LIVE_AUDIO.with_suffix(".lrc")
     playing = False
 
+    def write_lyrics():
+        # Replaced whole, so the captions pane never reads half a file.
+        partial = lyrics.with_name(lyrics.name + ".part")
+        partial.write_text(lrc_text(recording.captions))
+        partial.replace(lyrics)
+
     def play():
         nonlocal playing
         playing = True
+        write_lyrics()  # not earlier: the previous run's captions pane still reads this file
         show()
         feed.start()
 
@@ -1229,12 +1236,10 @@ def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=Fal
             recording.write(audio)
             if feed:
                 feed.add(audio)
-                # Replaced whole, so the captions pane never reads half a file.
-                partial = lyrics.with_name(lyrics.name + ".part")
-                partial.write_text(lrc_text(recording.captions))
-                partial.replace(lyrics)
                 if len(recording.parts) == HEAD_START_BLOCKS:
                     play()
+                elif playing:
+                    write_lyrics()
         if not recording.parts:
             raise RuntimeError("the rewrite was empty")
         if feed and not playing:

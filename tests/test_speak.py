@@ -841,6 +841,14 @@ class RenderLiveTest(unittest.TestCase):
         used["close_audio_panes"].assert_called_once_with()
         self.assertEqual(list(self.base.parent.iterdir()), [])
 
+    def test_a_render_that_fails_before_playing_leaves_the_old_live_captions_alone(self):
+        (self.tmp / "live.lrc").write_text("[00:00.00]Old.\n")
+        with mock.patch.multiple(speak, kokoro_speech=self.failing_speech(1),
+                                 rewrite_stream=lambda text, config, prompt, timeout: iter([])), \
+                self.assertRaises(RuntimeError):
+            speak.render("# Plan", dict(KOKORO), self.base, timeout=5, show=mock.Mock())
+        self.assertEqual((self.tmp / "live.lrc").read_text(), "[00:00.00]Old.\n")
+
     def test_a_render_that_fails_before_playing_leaves_the_spinner_to_preparing(self):
         show = mock.Mock()
         with mock.patch.multiple(speak, kokoro_speech=self.failing_speech(1), close_audio_panes=mock.DEFAULT,
