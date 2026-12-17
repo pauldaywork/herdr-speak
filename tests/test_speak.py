@@ -1364,6 +1364,11 @@ class PreparingLineTest(unittest.TestCase):
     def test_shows_the_spinner_frame_what_is_preparing_and_the_seconds(self):
         self.assertEqual(speak.preparing_line("the selection", 7, "⠹"), " ⠹ Preparing the selection… 7s")
 
+    def test_cancel_hint_names_the_key_that_started_it(self):
+        self.assertIn("prefix+shift+a", speak.cancel_hint("the selection"))
+        self.assertIn("prefix+shift+v", speak.cancel_hint("the plan"))
+        self.assertIn("prefix+shift+v", speak.cancel_hint("the answer"))
+
 
 class RunCaptionsTest(unittest.TestCase):
     def setUp(self):

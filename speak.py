@@ -1179,7 +1179,7 @@ def worker_plan(path):
             notify("Speak: couldn't start the speech server", str(error))
             return
         if config["rewrite"]:
-            notify("Speak: preparing the plan", "It plays once the audio is ready. Press the key again to cancel.")
+            notify("Speak: preparing the plan", f"It plays once the audio is ready. {cancel_hint('the plan')}")
             try:
                 render(text, config, base, timeout=config["planRewriteTimeout"])
             except (OSError, RuntimeError, http.client.HTTPException) as error:
@@ -1254,7 +1254,7 @@ def prepare_selection(text, cwd, label):
         except (OSError, RuntimeError) as error:
             notify("Speak: couldn't start the speech server", str(error))
             return
-        notify(f"Speak: preparing {label}", "It plays once the audio is ready. Press the key again to cancel.")
+        notify(f"Speak: preparing {label}", f"It plays once the audio is ready. {cancel_hint(label)}")
         try:
             render(text, config, base, prompt=PLAN_PROMPT, timeout=config["rewriteTimeout"], keep_source=True)
         except (OSError, RuntimeError, http.client.HTTPException) as error:
@@ -1581,6 +1581,14 @@ def preparing(label):
         close_preparing()
 
 
+def cancel_hint(label):
+    """Name the shortcut that started preparing label, and what it does, as the way to cancel."""
+    # shortcut: the README's default bindings; a rebind in herdr's config makes this wrong.
+    if label == "the selection":
+        return "Press prefix+shift+a (speak the selection) again to cancel."
+    return "Press prefix+shift+v (speak a plan or answer) again to cancel."
+
+
 def preparing_line(label, seconds, frame):
     return f" {frame} Preparing {label}… {seconds}s"
 
@@ -1590,7 +1598,7 @@ def run_preparing():
     label = os.environ.get("SPEAK_LABEL") or "the speech"
     start = time.monotonic()
     # Clear the pane, hide the cursor and write the hint once, under the spinner line.
-    sys.stdout.write("\x1b[2J\x1b[?25l\x1b[3;1H Press the key again to cancel.")
+    sys.stdout.write(f"\x1b[2J\x1b[?25l\x1b[3;1H {cancel_hint(label)}")
     try:
         for frame in itertools.cycle(SPINNER):
             line = preparing_line(label, int(time.monotonic() - start), frame)
