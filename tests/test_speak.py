@@ -1701,27 +1701,60 @@ class TakeBlockTest(unittest.TestCase):
         self.assertEqual(speak.take_block([("a", True)], True), 1)
 
 
+def reading_at_once():
+    """Run blocks()' reader to the end as it starts: the reply written before any of it is spoken."""
+    class Thread:
+        def __init__(self, target, daemon):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    return mock.patch.object(speak.threading, "Thread", Thread)
+
+
 class BlocksTest(unittest.TestCase):
+    """Ported from talk-back's helper/speaker.ts Speaker."""
     TEXT = "Hello. How are **you**? Fine. A.\n\nB. C. D.\n\nE. F."
 
     def texts(self, deltas):
-        return [speak.block_text(block) for block in speak.blocks(deltas)]
+        with reading_at_once():
+            return [speak.block_text(block) for block in speak.blocks(deltas)]
 
     def test_two_sentences_then_whole_paragraphs_of_at_least_four(self):
         self.assertEqual(self.texts([self.TEXT]), ["Hello. How are you?", "Fine. A. B. C. D.", "E. F."])
 
     def test_each_block_knows_whether_it_ends_a_paragraph(self):
-        self.assertEqual([block[-1][1] for block in speak.blocks([self.TEXT])], [False, True, True])
+        with reading_at_once():
+            self.assertEqual([block[-1][1] for block in speak.blocks([self.TEXT])], [False, True, True])
 
-    def test_the_blocks_dont_depend_on_how_the_text_streams(self):
-        self.assertEqual(self.texts(list(self.TEXT)), self.texts([self.TEXT]))
+    def test_a_reply_shorter_than_the_first_block_is_one_block(self):
+        self.assertEqual(self.texts(["Only one."]), ["Only one."])
 
-    def test_a_block_comes_out_before_the_stream_ends(self):
+    def test_a_later_block_takes_what_is_written_without_waiting(self):
+        more = threading.Event()
+
         def deltas():
             yield "One. Two. Three. Four"  # "Three." is finished once "Four" starts
-            raise RuntimeError("still streaming")
+            more.wait(2)
+            yield ". Five."
 
-        self.assertEqual(speak.block_text(next(speak.blocks(deltas()))), "One. Two.")
+        out = speak.blocks(deltas())
+        self.assertEqual(speak.block_text(next(out)), "One. Two.")
+        self.assertEqual(speak.block_text(next(out)), "Three.")  # doesn't wait for more text
+        more.set()
+        self.assertEqual(" ".join(speak.block_text(block) for block in out), "Four. Five.")
+
+    def test_a_stream_cut_off_is_raised_after_what_came_before(self):
+        def deltas():
+            yield "One. Two. Three. Four"
+            raise RuntimeError("cut off")
+
+        out = speak.blocks(deltas())
+        self.assertEqual(speak.block_text(next(out)), "One. Two.")
+        self.assertEqual(speak.block_text(next(out)), "Three.")
+        with self.assertRaisesRegex(RuntimeError, "cut off"):
+            next(out)
 
     def test_nothing_makes_no_blocks(self):
         self.assertEqual(self.texts(["", "  "]), [])
@@ -1850,7 +1883,8 @@ class RenderQwenTest(unittest.TestCase):
             yield b"\0" * 4800  # 0.1 s
 
         with mock.patch.multiple(speak, synthesize=synthesize, segment_starts=lambda pcm, config: starts,
-                                 rewrite_stream=lambda text, config, prompt, timeout: iter([rewrite])):
+                                 rewrite_stream=lambda text, config, prompt, timeout: iter([rewrite])), \
+                reading_at_once():
             speak.render("# Plan", dict(speak.DEFAULTS), self.base, timeout=5)
         return speak.spoken_file(self.base, ".lrc").read_text()
 
@@ -1873,10 +1907,6 @@ class RenderQwenTest(unittest.TestCase):
         self.render("One. Two.\n\nThree.", None)
         self.assertEqual(speak.spoken_file(self.base, ".md").read_text(), "One. Two.\n\nThree.\n")
         self.assertGreater(speak.spoken_file(self.base, ".opus").stat().st_size, 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class EnsureServiceTest(unittest.TestCase):
@@ -2083,3 +2113,7 @@ class EnsureTtsTest(unittest.TestCase):
 
     def test_kokoro_starts_only_kokoro_without_a_warm_up(self):
         self.assertEqual(self.ensure({"kokoro-tts": True}, dict(KOKORO)), (["kokoro-tts"], []))
+
+
+if __name__ == "__main__":
+    unittest.main()

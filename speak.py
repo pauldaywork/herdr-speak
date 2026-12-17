@@ -674,26 +674,53 @@ def take_block(sentences, first):
 
 
 def blocks(deltas):
-    """The streamed rewrite as blocks of (sentence, ends_paragraph), as talk-back groups a reply.
+    """The streamed rewrite as blocks of (sentence, ends_paragraph), as talk-back's Speaker takes them.
 
-    A block comes out once a sentence after it has arrived, so more text can't
-    change it. Blocks match across streaming except where markdown spans a sentence end.
+    The rewrite is read on its own thread, as Speaker.add gets it. The first
+    block waits for two finished sentences, unless the reply ends sooner. A
+    later block takes whatever sentences are written by the time the block
+    before it is done, so speech never waits for text. A stream that fails is
+    raised once the sentences before it are taken.
     """
-    buffer, pending, first = "", [], True
-    for delta in deltas:
-        # shortcut: markdown spanning a sentence end (a link like [a. b](url)) is stripped per finished piece, so it can survive when the text streams in small pieces; strip each delta first if rewrites start containing links.
-        finished, buffer = finished_sentences(buffer + delta)
-        pending += to_sentences(finished, False)
-        while pending and (n := take_block(pending, first)) < len(pending):
-            yield pending[:n]
-            del pending[:n]
-            first = False
-    pending += to_sentences(buffer, True)
-    while pending:
-        n = take_block(pending, first)
-        yield pending[:n]
-        del pending[:n]
+    ready = threading.Condition()
+    sentences, state = [], {"ended": False, "error": None}
+
+    def read():
+        pending, started, tail = "", False, []
+        try:
+            for delta in deltas:
+                # shortcut: markdown spanning a sentence end (a link like [a. b](url)) is stripped per finished piece, so it can survive when the text streams in small pieces; strip each delta first if rewrites start containing links.
+                finished, rest = finished_sentences(pending + delta)
+                if not started and len(split_sentences(finished)) < FIRST_BLOCK_SENTENCES:
+                    pending += delta
+                    continue
+                pending, started = rest, True
+                if finished:
+                    with ready:
+                        sentences.extend(to_sentences(finished, False))
+                        ready.notify()
+            tail = to_sentences(pending, True)
+        except Exception as error:  # noqa: BLE001 - raised where the blocks are taken
+            state["error"] = error
+        with ready:
+            sentences.extend(tail)
+            state["ended"] = True
+            ready.notify()
+
+    threading.Thread(target=read, daemon=True).start()
+    first = True
+    while True:
+        with ready:
+            ready.wait_for(lambda: sentences or state["ended"])
+            if not sentences:
+                if state["error"]:
+                    raise state["error"]
+                return
+            n = take_block(sentences, first)
+            block = sentences[:n]
+            del sentences[:n]
         first = False
+        yield block
 
 
 def block_text(block):
