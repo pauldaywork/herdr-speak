@@ -2090,6 +2090,25 @@ class EnsureTtsTest(unittest.TestCase):
                 mock.patch.object(speak, "warm_up", lambda service: None):
             speak.ensure_tts(dict(speak.DEFAULTS))
 
+    def test_a_failed_start_raises_at_once_like_promise_all(self):
+        release = threading.Event()
+
+        def ensure_service(service, config):
+            if service["name"] == "qwen3-tts":
+                release.wait(5)  # Qwen still starting
+                return True
+            raise RuntimeError("no GPU")
+
+        started = time.monotonic()
+        try:
+            with mock.patch.object(speak, "ensure_service", ensure_service), \
+                    mock.patch.object(speak, "warm_up", lambda service: None), \
+                    self.assertRaisesRegex(RuntimeError, "no GPU"):
+                speak.ensure_tts(dict(speak.DEFAULTS))
+            self.assertLess(time.monotonic() - started, 2)
+        finally:
+            release.set()
+
     def test_both_are_warmed_up_every_time_even_when_already_running(self):
         self.ensure({"qwen3-tts": False, "parakeet": False}, dict(speak.DEFAULTS))
         for _ in range(2):

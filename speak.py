@@ -13,7 +13,6 @@ detached worker so the herdr action returns at once.
 """
 
 import base64
-import concurrent.futures
 import contextlib
 import glob
 import http.client
@@ -432,9 +431,20 @@ def ensure_tts(config):
         ensure_service(kokoro_service(config), config)
         return
     services = [qwen_service(config), parakeet_service(config)]
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        for start in [pool.submit(ensure_service, service, config) for service in services]:
-            start.result()
+    # Like Promise.all: the first failure raises at once, and a start still running dies with the worker.
+    results = queue.Queue()
+
+    def start(service):
+        try:
+            results.put(ensure_service(service, config) and None)
+        except Exception as error:  # noqa: BLE001 - raised below
+            results.put(error)
+
+    for service in services:
+        threading.Thread(target=start, args=(service,), daemon=True).start()
+    for _ in services:
+        if error := results.get():
+            raise error
     for service in services:
         threading.Thread(target=warm_up, args=(service,), daemon=True).start()
 
