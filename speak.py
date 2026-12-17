@@ -13,6 +13,7 @@ detached worker so the herdr action returns at once.
 """
 
 import base64
+import bisect
 import contextlib
 import glob
 import http.client
@@ -24,12 +25,17 @@ import os
 import queue
 import random
 import re
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import termios
+import textwrap
 import threading
 import time
+import tty
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1475,6 +1481,17 @@ def show_plan(path):
     save_panes(panes)
 
 
+PLAYER_SOCKETS = itertools.count()
+
+
+def player_socket():
+    """A new path for a player's IPC socket, which its captions pane asks for the time.
+
+    Each player gets its own, so an mpv that is closing and removes its socket never removes a new one's.
+    """
+    return STATE_DIR / f"mpv-{os.getpid()}-{next(PLAYER_SOCKETS)}.sock"
+
+
 def open_player(path, audio, paused):
     """Open mpv on saved audio under the text pane, with live captions between them.
 
@@ -1490,14 +1507,16 @@ def open_player(path, audio, paused):
     else:
         target, direction = os.environ.get("SPEAK_TARGET_PANE"), "right"
     cwd = Path(path).parent
+    socket_path = str(player_socket())
     lyrics = Path(audio).with_suffix(".lrc")
     if lyrics.exists():
-        captions = open_pane("captions", direction, target, cwd, {"SPEAK_LYRICS": str(lyrics)})
+        captions = open_pane("captions", direction, target, cwd,
+                             {"SPEAK_LYRICS": str(lyrics), "SPEAK_SOCKET": socket_path})
         if captions:
             panes["captions"] = {"pane": captions, "plan": path}
             # Without captions the player goes under the text: the audio is the point.
             target, direction = captions, "down"
-    env = {"SPEAK_AUDIO": str(audio)}
+    env = {"SPEAK_AUDIO": str(audio), "SPEAK_SOCKET": socket_path}
     if paused:
         env["SPEAK_PAUSE"] = "1"
     pane = open_pane("plan-player", direction, target, cwd, env)
@@ -1506,12 +1525,13 @@ def open_player(path, audio, paused):
     save_panes(panes)
 
 
-def player_command(audio, paused):
-    """mpv on saved audio, kept open at the end, with a time line and progress bar."""
+def player_command(audio, paused, socket_path):
+    """mpv on audio, kept open at the end, with a time line, a progress bar and an IPC socket for the captions."""
     command = [
         "mpv", "--no-video", "--audio-display=no", "--keep-open=yes", "--term-osd-bar",
         "--msg-level=all=warn,statusline=status",
         "--term-status-msg=${?pause==yes:Paused }${time-pos} / ${duration}",
+        f"--input-ipc-server={socket_path}",
     ]
     if paused:
         command.append("--pause")
@@ -1520,7 +1540,9 @@ def player_command(audio, paused):
 
 def run_player():
     """Run in the player pane: become mpv on the audio the pane was opened with."""
-    command = player_command(os.environ["SPEAK_AUDIO"], bool(os.environ.get("SPEAK_PAUSE")))
+    command = player_command(
+        os.environ["SPEAK_AUDIO"], bool(os.environ.get("SPEAK_PAUSE")), os.environ["SPEAK_SOCKET"],
+    )
     try:
         os.execvp(command[0], command)
     except OSError:
@@ -1628,41 +1650,92 @@ def show_selection(base):
         open_player(text, spoken_file(base, ".opus"), paused=False)
 
 
-def sptlrx_config(folder):
-    """sptlrx settings: follow mpv over MPRIS every 250 ms, with lyrics only from folder."""
-    return "\n".join([
-        "player: mpris",
-        "updateInterval: 250",
-        "mpris:",
-        "  players: [mpv]",
-        "local:",
-        f"  folder: {json.dumps(str(folder))}",
-        "style:",
-        "  hAlignment: left",
-        "  before: {faint: true}",
-        '  current: {bold: true, foreground: "3"}',
-        "  after: {}",
-    ]) + "\n"
+LRC_LINE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
+
+
+def parse_lrc(text):
+    """(seconds, line) captions from an .lrc's time-tagged lines, in order; other lines are skipped."""
+    captions = []
+    for line in text.splitlines():
+        if match := LRC_LINE.fullmatch(line):
+            captions.append((int(match[1]) * 60 + float(match[2]), match[3]))
+    return captions
+
+
+def current_caption(captions, seconds):
+    """The index of the caption playing at seconds: the last to start by then, or -1 before the first or with no time."""
+    if seconds is None:
+        return -1
+    return bisect.bisect_right([start for start, _ in captions], seconds) - 1
+
+
+# Earlier lines faint, the current one bold yellow.
+EARLIER, CURRENT, PLAIN = "\x1b[2m", "\x1b[1;33m", "\x1b[0m"
+
+
+def caption_rows(captions, current, width, height):
+    """The captions pane's rows: each caption wrapped to width and styled, scrolled to keep the current one mid-pane."""
+    rows, at = [], 0
+    for index, (_, line) in enumerate(captions):
+        if index == current:
+            at = len(rows)
+        style = EARLIER if index < current else CURRENT if index == current else ""
+        rows += [f"{style}{piece}{PLAIN}" if style else piece for piece in textwrap.wrap(line, max(width, 1)) or [""]]
+    top = max(0, at - height // 2)
+    return rows[top:top + height]
+
+
+def mpv_time(path):
+    """mpv's position in seconds, asked over its IPC socket at path; None while mpv isn't answering or has no position."""
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            client.connect(str(path))
+            client.sendall(b'{"command": ["get_property", "time-pos"], "request_id": 1}\n')
+            with client.makefile(encoding="utf-8") as replies:
+                for line in replies:
+                    reply = json.loads(line)
+                    if reply.get("request_id") == 1:  # mpv may send event lines first
+                        return reply.get("data") if reply.get("error") == "success" else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def caption_frame(lyrics, socket_path, size):
+    """The captions pane's rows now: the .lrc read afresh, so blocks added while it renders appear, mpv's line highlighted."""
+    try:
+        captions = parse_lrc(Path(lyrics).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        captions = []
+    return caption_rows(captions, current_caption(captions, mpv_time(socket_path)), size.columns, size.lines)
 
 
 def run_captions():
-    """Run in the captions pane: become sptlrx, showing the .lrc in step with the mpv player.
-
-    sptlrx picks the .lrc whose name best matches what mpv is playing, so its
-    folder holds only this one, and its config is ours rather than the user's.
-    """
-    lyrics = Path(os.environ["SPEAK_LYRICS"])
-    folder = STATE_DIR / "captions"
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(parents=True)
-    (folder / lyrics.name).symlink_to(lyrics)
-    config = STATE_DIR / "sptlrx.yaml"
-    config.write_text(sptlrx_config(folder))
-    command = ["sptlrx", "--config", str(config)]
+    """Run in the captions pane: redraw SPEAK_LYRICS in step with the mpv on SPEAK_SOCKET every 250 ms, until q."""
+    lyrics, socket_path = os.environ["SPEAK_LYRICS"], os.environ["SPEAK_SOCKET"]
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    sys.stdout.write("\x1b[?25l")  # hide the cursor
+    shown = None
     try:
-        os.execvp(command[0], command)
-    except OSError:
-        notify("Speak: sptlrx not found", "Install sptlrx (sudo apt install sptlrx) to show live captions.")
+        while True:
+            size = shutil.get_terminal_size()
+            rows = caption_frame(lyrics, socket_path, size)
+            if (size, rows) != shown:
+                sys.stdout.write("\x1b[H\x1b[2J" + "\n".join(rows))
+                sys.stdout.flush()
+                shown = (size, rows)
+            # b"" is stdin closing with the pane.
+            if select.select([fd], [], [], 0.25)[0] and os.read(fd, 1) in (b"q", b"Q", b""):
+                return
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        sys.stdout.write("\x1b[?25h")
+        sys.stdout.flush()
 
 
 def plugin_context():

@@ -5,6 +5,7 @@ import http.server
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1126,6 +1127,7 @@ class PanesTest(unittest.TestCase):
         patches = [
             mock.patch.dict(os.environ, self.env),
             mock.patch.object(speak, "PANES_FILE", self.tmp / "panes.json"),
+            mock.patch.object(speak, "player_socket", return_value=Path("/s/mpv.sock")),
         ]
         for patch in patches:
             patch.start()
@@ -1166,8 +1168,15 @@ class PanesTest(unittest.TestCase):
         speak.open_player("/work/plan.md", Path("/s/plan.opus"), paused=True)
         self.assertEqual(self.calls("plugin")[-1],
             "plugin pane open --plugin speak --entrypoint plan-player --placement split"
-            " --direction down --cwd /work --env SPEAK_AUDIO=/s/plan.opus --env SPEAK_PAUSE=1"
+            " --direction down --cwd /work --env SPEAK_AUDIO=/s/plan.opus --env SPEAK_SOCKET=/s/mpv.sock --env SPEAK_PAUSE=1"
             " --no-focus --target-pane p1")
+
+    def test_the_captions_and_player_share_one_socket(self):
+        audio = speak.spoken_file(self.saved("plan"), ".opus")
+        speak.open_player("/work/plan.md", audio, paused=False)
+        captions, player = self.calls("plugin")
+        self.assertIn("--env SPEAK_SOCKET=/s/mpv.sock", captions)
+        self.assertIn("--env SPEAK_SOCKET=/s/mpv.sock", player)
 
     def test_a_playing_player_has_no_pause_flag(self):
         speak.show_plan("/work/plan.md")
@@ -1193,9 +1202,9 @@ class PanesTest(unittest.TestCase):
         speak.open_player("/work/docs/plan.md", audio, paused=False)
         self.assertEqual(self.calls("plugin")[1:], [
             "plugin pane open --plugin speak --entrypoint captions --placement split --direction down"
-            f" --cwd /work/docs --env SPEAK_LYRICS={audio.with_suffix('.lrc')} --no-focus --target-pane p1",
+            f" --cwd /work/docs --env SPEAK_LYRICS={audio.with_suffix('.lrc')} --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p1",
             "plugin pane open --plugin speak --entrypoint plan-player --placement split --direction down"
-            f" --cwd /work/docs --env SPEAK_AUDIO={audio} --no-focus --target-pane p2",
+            f" --cwd /work/docs --env SPEAK_AUDIO={audio} --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p2",
         ])
         entry = {"plan": "/work/docs/plan.md"}
         self.assertEqual(json.loads(speak.PANES_FILE.read_text()), {
@@ -1295,9 +1304,9 @@ class PanesTest(unittest.TestCase):
             "plugin pane open --plugin speak --entrypoint plan-view --placement split --direction right"
             f" --cwd {folder} --env SPEAK_PLAN={folder}/selection-1.txt --no-focus --target-pane w2",
             "plugin pane open --plugin speak --entrypoint captions --placement split --direction down"
-            f" --cwd {folder} --env SPEAK_LYRICS={folder}/selection-1.lrc --no-focus --target-pane p1",
+            f" --cwd {folder} --env SPEAK_LYRICS={folder}/selection-1.lrc --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p1",
             "plugin pane open --plugin speak --entrypoint plan-player --placement split --direction down"
-            f" --cwd {folder} --env SPEAK_AUDIO={folder}/selection-1.opus --no-focus --target-pane p2",
+            f" --cwd {folder} --env SPEAK_AUDIO={folder}/selection-1.opus --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p2",
         ])
         entry = {"plan": f"{folder}/selection-1.txt"}
         self.assertEqual(json.loads(speak.PANES_FILE.read_text()), {
@@ -1349,7 +1358,7 @@ class PanesTest(unittest.TestCase):
 
 class PlayerCommandTest(unittest.TestCase):
     def test_mpv_stays_open_with_a_progress_bar(self):
-        command = speak.player_command("/s/plan.opus", paused=False)
+        command = speak.player_command("/s/plan.opus", paused=False, socket_path="/s/mpv.sock")
         self.assertEqual(command[0], "mpv")
         self.assertEqual(command[-1], "/s/plan.opus")
         for flag in ("--no-video", "--keep-open=yes", "--term-osd-bar"):
@@ -1357,7 +1366,23 @@ class PlayerCommandTest(unittest.TestCase):
         self.assertNotIn("--pause", command)
 
     def test_paused_starts_paused(self):
-        self.assertIn("--pause", speak.player_command("/s/plan.opus", paused=True))
+        self.assertIn("--pause", speak.player_command("/s/plan.opus", paused=True, socket_path="/s/mpv.sock"))
+
+    def test_mpv_answers_on_the_socket_the_captions_ask(self):
+        self.assertIn("--input-ipc-server=/s/mpv.sock",
+                      speak.player_command("/s/plan.opus", paused=False, socket_path="/s/mpv.sock"))
+
+    def test_each_player_gets_its_own_socket_in_the_state_dir(self):
+        first, second = speak.player_socket(), speak.player_socket()
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.parent, speak.STATE_DIR)
+        self.assertEqual(first.suffix, ".sock")
+
+    def test_the_player_pane_runs_mpv_with_its_socket(self):
+        env = {"SPEAK_AUDIO": "/s/plan.opus", "SPEAK_SOCKET": "/s/mpv.sock"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(speak.os, "execvp") as execvp:
+            speak.run_player()
+        execvp.assert_called_once_with("mpv", speak.player_command("/s/plan.opus", False, "/s/mpv.sock"))
 
 
 class PreparingLineTest(unittest.TestCase):
@@ -1370,47 +1395,94 @@ class PreparingLineTest(unittest.TestCase):
         self.assertIn("prefix+shift+v", speak.cancel_hint("the answer"))
 
 
-class RunCaptionsTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.folder = speak.STATE_DIR / "captions"
-        self.config = speak.STATE_DIR / "sptlrx.yaml"
+def fake_mpv(test, replies):
+    """A Unix socket answering every connection with replies, one JSON line each; returns its path and the requests."""
+    path = Path(tempfile.mkdtemp()) / "mpv.sock"
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(path))
+    server.listen()
+    requests = []
 
-    def lrc(self, name, text="[00:00.00]Hi.\n"):
-        path = self.tmp / name
-        path.write_text(text)
-        return path
+    def serve():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                requests.append(conn.makefile().readline())
+                conn.sendall("".join(json.dumps(reply) + "\n" for reply in replies).encode())
 
-    def run_captions(self, lyrics, **patches):
-        with mock.patch.dict(os.environ, {"SPEAK_LYRICS": str(lyrics)}), \
-                mock.patch.object(speak.os, "execvp", **patches) as execvp:
-            speak.run_captions()
-        return execvp
+    threading.Thread(target=serve, daemon=True).start()
+    test.addCleanup(server.close)
+    return path, requests
 
-    def test_becomes_sptlrx_on_a_folder_holding_only_this_lrc(self):
-        self.lrc("other.lrc", "[00:00.00]Wrong file.\n")
-        execvp = self.run_captions(self.lrc("selection-1.lrc"))
-        execvp.assert_called_once_with("sptlrx", ["sptlrx", "--config", str(self.config)])
-        self.assertEqual([p.name for p in self.folder.iterdir()], ["selection-1.lrc"])
-        self.assertEqual((self.folder / "selection-1.lrc").read_text(), "[00:00.00]Hi.\n")
-        self.assertEqual(self.config.read_text(), speak.sptlrx_config(self.folder))
 
-    def test_a_new_selection_replaces_the_last_in_the_folder(self):
-        self.run_captions(self.lrc("selection-1.lrc"))
-        self.run_captions(self.lrc("selection-2.lrc"))
-        self.assertEqual([p.name for p in self.folder.iterdir()], ["selection-2.lrc"])
+EARLIER, CURRENT, PLAIN = "\x1b[2m", "\x1b[1;33m", "\x1b[0m"
 
-    def test_a_missing_sptlrx_is_reported(self):
-        with mock.patch.object(speak, "notify") as notify:
-            self.run_captions(self.lrc("selection-1.lrc"), side_effect=FileNotFoundError("sptlrx"))
-        notify.assert_called_once_with(
-            "Speak: sptlrx not found", "Install sptlrx (sudo apt install sptlrx) to show live captions.")
 
-    def test_the_config_follows_mpv_quickly_and_reads_only_local_lyrics(self):
-        text = speak.sptlrx_config(Path("/state/cap tions"))
-        for line in ("player: mpris", "updateInterval: 250", "mpris:", "  players: [mpv]",
-                     "local:", '  folder: "/state/cap tions"', "  hAlignment: left"):
-            self.assertIn(line + "\n", text)
+class CaptionsTest(unittest.TestCase):
+    def test_an_lrc_is_read_as_seconds_and_lines_skipping_anything_else(self):
+        text = "[00:01.50]One.\n\nnot a caption\n[01:02.25]Two.\n[00:03.00]\n"
+        self.assertEqual(speak.parse_lrc(text), [(1.5, "One."), (62.25, "Two."), (3.0, "")])
+
+    def test_what_lrc_text_writes_reads_back(self):
+        captions = [(0.0, "One."), (1.1, "Two.")]
+        self.assertEqual(speak.parse_lrc(speak.lrc_text(captions)), captions)
+
+    def test_the_current_caption_is_the_last_to_start_by_then(self):
+        captions = [(0.0, "One."), (1.5, "Two."), (3.0, "Three.")]
+        self.assertEqual(speak.current_caption(captions, 0.0), 0)
+        self.assertEqual(speak.current_caption(captions, 1.49), 0)
+        self.assertEqual(speak.current_caption(captions, 1.5), 1)
+        self.assertEqual(speak.current_caption(captions, 99), 2)
+        self.assertEqual(speak.current_caption([(0.5, "Late.")], 0.1), -1)
+        self.assertEqual(speak.current_caption(captions, None), -1)
+
+    def test_earlier_lines_are_faint_and_the_current_one_bold_as_before(self):
+        captions = [(0.0, "One."), (1.0, "Two."), (2.0, "Three.")]
+        self.assertEqual(speak.caption_rows(captions, 1, 40, 10),
+                         [f"{EARLIER}One.{PLAIN}", f"{CURRENT}Two.{PLAIN}", "Three."])
+
+    def test_long_lines_wrap_to_the_pane(self):
+        self.assertEqual(speak.caption_rows([(0.0, "one two three")], 0, 7, 10),
+                         [f"{CURRENT}one two{PLAIN}", f"{CURRENT}three{PLAIN}"])
+
+    def test_the_current_line_stays_mid_pane_once_the_lines_overflow_it(self):
+        captions = [(float(n), f"L{n}") for n in range(10)]
+        self.assertEqual(speak.caption_rows(captions, 6, 40, 4),
+                         [f"{EARLIER}L4{PLAIN}", f"{EARLIER}L5{PLAIN}", f"{CURRENT}L6{PLAIN}", "L7"])
+
+    def test_before_anything_plays_the_first_lines_show_plain(self):
+        captions = [(float(n), f"L{n}") for n in range(10)]
+        self.assertEqual(speak.caption_rows(captions, -1, 40, 3), ["L0", "L1", "L2"])
+
+    def test_mpvs_time_comes_from_its_socket_past_any_event_lines(self):
+        path, requests = fake_mpv(self, [{"event": "playback-restart"},
+                                         {"data": 12.5, "request_id": 1, "error": "success"}])
+        self.assertEqual(speak.mpv_time(path), 12.5)
+        self.assertEqual(json.loads(requests[0]), {"command": ["get_property", "time-pos"], "request_id": 1})
+
+    def test_no_time_while_mpv_has_no_position_or_isnt_there(self):
+        path, _ = fake_mpv(self, [{"request_id": 1, "error": "property unavailable"}])
+        self.assertIsNone(speak.mpv_time(path))
+        self.assertIsNone(speak.mpv_time(Path(tempfile.mkdtemp()) / "gone.sock"))
+
+    def test_each_frame_reads_the_lrc_again_so_new_blocks_appear(self):
+        lyrics = Path(tempfile.mkdtemp()) / "live.lrc"
+        lyrics.write_text("[00:00.00]One.\n")
+        path, _ = fake_mpv(self, [{"data": 1.2, "request_id": 1, "error": "success"}])
+        size = os.terminal_size((40, 10))
+        self.assertEqual(speak.caption_frame(lyrics, path, size), [f"{CURRENT}One.{PLAIN}"])
+        lyrics.write_text("[00:00.00]One.\n[00:01.00]Two.\n")
+        self.assertEqual(speak.caption_frame(lyrics, path, size), [f"{EARLIER}One.{PLAIN}", f"{CURRENT}Two.{PLAIN}"])
+
+    def test_a_missing_lrc_or_player_shows_what_it_can(self):
+        size = os.terminal_size((40, 10))
+        gone = Path(tempfile.mkdtemp())
+        self.assertEqual(speak.caption_frame(gone / "live.lrc", gone / "mpv.sock", size), [])
+        (gone / "live.lrc").write_text("[00:00.00]One.\n")
+        self.assertEqual(speak.caption_frame(gone / "live.lrc", gone / "mpv.sock", size), ["One."])
 
 
 class PickTest(unittest.TestCase):
