@@ -19,6 +19,15 @@ title = "Speak: stop and close the text, captions and player panes"
 contexts = ["pane"]
 command = ["python3", "speak.py", "close"]
 
+# Press to free the GPU: stop any speech, then the Qwen3-TTS and Parakeet
+# containers. The next thing you speak starts them again. Nothing else stops
+# them, since other tools such as talk-back share them.
+[[actions]]
+id = "shutdown"
+title = "Speak: stop the speech servers to free their VRAM"
+contexts = ["pane"]
+command = ["python3", "speak.py", "shutdown"]
+
 # Press to pick a markdown plan, or paragraphs of the last answer, and hear it;
 # press again while it is preparing to cancel.
 [[actions]]

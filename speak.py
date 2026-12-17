@@ -1757,6 +1757,31 @@ def stop():
     return True
 
 
+def shutdown():
+    """Stop any speech, then the speech servers in a detached process: docker stop can take seconds."""
+    stop()
+    with open(LOG_FILE, "a") as log:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "stop-servers"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        )
+
+
+def stop_servers():
+    """docker stop the speech servers to free their VRAM.
+
+    Only speak.shutdown stops them: other tools, such as talk-back, may be using them.
+    """
+    config = load_config()
+    names = [config["container"], *(["parakeet"] if config["engine"] == "qwen" else [])]
+    result = subprocess.run(["docker", "stop", *names], capture_output=True, text=True, check=False)
+    if result.returncode == 0:
+        notify("Speak: speech servers stopped",
+               f"{' and '.join(names)} stopped; their VRAM is free until you next speak something.")
+    else:
+        notify("Speak: couldn't stop the speech servers", result.stderr.strip()[-300:])
+
+
 def start_worker(args):
     """Run `speak.py worker *args` detached, so the caller returns at once."""
     with open(LOG_FILE, "a") as log:
@@ -1783,6 +1808,10 @@ def main(argv):
         stop()
     elif command == "close":
         close_panes()
+    elif command == "shutdown":
+        shutdown()
+    elif command == "stop-servers":
+        stop_servers()
     elif command == "worker":
         exit_on_sigterm()
         try:
@@ -1810,8 +1839,8 @@ def main(argv):
     elif command == "captions":
         run_captions()
     else:
-        print(f"usage: {argv[0]} stop | close | plan | selection | pick | paragraphs | player | captions | preparing",
-              file=sys.stderr)
+        print(f"usage: {argv[0]} stop | close | shutdown | stop-servers | plan | selection | pick | paragraphs"
+              " | player | captions | preparing", file=sys.stderr)
         return 2
     return 0
 

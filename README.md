@@ -33,6 +33,7 @@ Last answer reads the focused pane's last answer from the session herdr records 
 | `speak.plan` | `prefix+shift+v` | Pick a markdown plan, or paragraphs of the last answer, prepare the audio, then show it beside the pane with live captions and a player. Invoke again to cancel preparing. |
 | `speak.selection` | `prefix+shift+a` | Speak the selected text, rewritten for listening, and show it beside the pane with live captions and a player. Invoke again to cancel preparing. |
 | `speak.close` | `prefix+shift+b` | Stop any speech or preparing, and close the spinner, text, captions and player panes the plugin opened, leaving the layout as it was. |
+| `speak.shutdown` | `prefix+shift+q` | Stop any speech, then the Qwen3-TTS and Parakeet containers, to free their VRAM. The next thing you speak starts them again. Nothing else stops them, since other tools may use them. |
 | `speak.stop` | | Stop playback. |
 
 ## Requirements
@@ -104,11 +105,17 @@ key = "prefix+shift+b"
 type = "plugin_action"
 command = "speak.close"
 description = "speak: stop and close the text, captions and player panes"
+
+[[keys.command]]
+key = "prefix+shift+q"
+type = "plugin_action"
+command = "speak.shutdown"
+description = "speak: stop the speech servers to free their VRAM"
 ```
 
 Any of these keys cancels a plan, selection or picked answer being prepared, whichever key started it. Once a plan or selection is playing, `mpv` plays it, so press `q` in the player to stop it. When you're done, `prefix+shift+b` stops everything and closes every pane the plugin opened in one go; panes you closed yourself are skipped, and your own panes are never touched.
 
-The plan, selection and close keys avoid herdr's own bindings: `prefix+shift+p` renames a pane, `prefix+shift+r` reloads the config and `prefix+shift+x` closes a tab.
+The plugin's keys avoid herdr's own bindings: `prefix+shift+p` renames a pane, `prefix+shift+r` reloads the config and `prefix+shift+x` closes a tab.
 
 For Pi panes, run `herdr integration install pi` so herdr records Pi's session. Without it, the plugin falls back to the newest Pi session in the pane's working directory.
 

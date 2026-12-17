@@ -1632,9 +1632,14 @@ class ManifestTest(unittest.TestCase):
         [pane] = [p for p in self.manifest["panes"] if p["id"] == "plan-view"]
         self.assertEqual(pane["command"], ["sh", "-c", 'exec nvim -R -c "set filetype=markdown" "$SPEAK_PLAN"'])
 
-    def test_the_actions_are_stop_close_plan_and_selection(self):
+    def test_the_actions_are_stop_close_plan_selection_and_shutdown(self):
         # speak.last and speak.last-verbatim are gone: Last answer in speak.plan replaces them.
-        self.assertEqual(sorted(a["id"] for a in self.manifest["actions"]), ["close", "plan", "selection", "stop"])
+        self.assertEqual(sorted(a["id"] for a in self.manifest["actions"]),
+                         ["close", "plan", "selection", "shutdown", "stop"])
+
+    def test_the_shutdown_action_runs_speak_shutdown(self):
+        [action] = [a for a in self.manifest["actions"] if a["id"] == "shutdown"]
+        self.assertEqual(action["command"], ["python3", "speak.py", "shutdown"])
 
     def test_the_close_action_runs_speak_close(self):
         [action] = [a for a in self.manifest["actions"] if a["id"] == "close"]
@@ -2104,6 +2109,50 @@ class EnsureTtsTest(unittest.TestCase):
     def test_kokoro_starts_only_kokoro_without_a_warm_up(self):
         self.ensure({"kokoro-tts": True}, dict(KOKORO))
         self.assertEqual((self.tried, self.warmed), (["kokoro-tts"], []))
+
+
+class ShutdownTest(unittest.TestCase):
+    def test_shutdown_stops_speech_then_the_servers_in_the_background(self):
+        tmp = Path(tempfile.mkdtemp())
+        with mock.patch.object(speak, "stop") as stop, mock.patch.object(speak.subprocess, "Popen") as popen, \
+                mock.patch.object(speak, "LOG_FILE", tmp / "speak.log"), \
+                mock.patch.object(speak, "PID_FILE", tmp / "worker.pid"):
+            speak.shutdown()
+        stop.assert_called_once()
+        self.assertEqual(popen.call_args.args[0][-1], "stop-servers")
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertFalse((tmp / "worker.pid").exists())  # so a speak key can't cancel it
+
+    def stop_servers(self, config, code=0):
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, code, stdout="", stderr="Error: boom" if code else "")
+
+        with mock.patch.object(speak, "load_config", return_value=config), \
+                mock.patch.object(speak.subprocess, "run", run), mock.patch.object(speak, "notify") as notify:
+            speak.stop_servers()
+        return commands, notify.call_args.args
+
+    def test_qwen_and_parakeet_are_stopped(self):
+        commands, note = self.stop_servers(dict(speak.DEFAULTS))
+        self.assertEqual(commands, [["docker", "stop", "qwen3-tts", "parakeet"]])
+        self.assertEqual(note[0], "Speak: speech servers stopped")
+
+    def test_with_kokoro_only_kokoro_is_stopped(self):
+        commands, _ = self.stop_servers(dict(KOKORO))
+        self.assertEqual(commands, [["docker", "stop", "kokoro-tts"]])
+
+    def test_a_failed_stop_is_reported(self):
+        _, note = self.stop_servers(dict(speak.DEFAULTS), code=1)
+        self.assertEqual(note, ("Speak: couldn't stop the speech servers", "Error: boom"))
+
+    def test_main_runs_both_commands(self):
+        for command, name in (("shutdown", "shutdown"), ("stop-servers", "stop_servers")):
+            with mock.patch.object(speak, name) as run:
+                self.assertEqual(speak.main(["speak.py", command]), 0)
+            run.assert_called_once()
 
 
 if __name__ == "__main__":
