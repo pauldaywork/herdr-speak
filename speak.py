@@ -13,6 +13,7 @@ detached worker so the herdr action returns at once.
 """
 
 import base64
+import concurrent.futures
 import contextlib
 import glob
 import http.client
@@ -386,8 +387,7 @@ def ensure_service(service, config):
         # To a .part first, so a cut-off download is never taken for the model.
         part = path.with_name(path.name + ".part")
         result = subprocess.run(
-            ["curl", "-fsSL", "--create-dirs",
-             "--speed-limit", "1024", "--speed-time", "60", "-o", str(part), url], capture_output=True, text=True, check=False,
+            ["curl", "-fsSL", "--create-dirs", "-o", str(part), url], capture_output=True, text=True, check=False,
         )
         if result.returncode != 0:
             raise RuntimeError(f"Downloading {url} failed: {result.stderr.strip()[-300:]}")
@@ -423,30 +423,20 @@ def warm_up(service):
 
 
 def ensure_tts(config):
-    """Start the servers config's engine speaks through, warming up any this started.
+    """Start the servers config's engine speaks through.
 
-    Parakeet only times Qwen's captions: if it won't start, they fall back to a line a block.
+    For Qwen, as talk-back starts up: Qwen and Parakeet start together and both
+    must come up, then both are warmed up in the background, every time.
     """
     if config["engine"] == "kokoro":
         ensure_service(kokoro_service(config), config)
         return
-    started = ensure_service(qwen_service(config), config)
-    if started:
-        threading.Thread(target=warm_up, args=(qwen_service(config),), daemon=True).start()
-    # Parakeet only times captions, so a slow or broken start must not hold the speech up.
-    threading.Thread(target=start_parakeet, args=(config,), daemon=True).start()
-
-
-def start_parakeet(config):
-    """Start Parakeet and warm it up if this started it, logging a failure."""
-    service = parakeet_service(config)
-    try:
-        started = ensure_service(service, config)
-    except (OSError, RuntimeError) as error:
-        print(f"captions fall back to a line a block: {error!r}", file=sys.stderr)
-        return
-    if started:
-        warm_up(service)
+    services = [qwen_service(config), parakeet_service(config)]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        for start in [pool.submit(ensure_service, service, config) for service in services]:
+            start.result()
+    for service in services:
+        threading.Thread(target=warm_up, args=(service,), daemon=True).start()
 
 
 # --- Turning it into speech --------------------------------------------------

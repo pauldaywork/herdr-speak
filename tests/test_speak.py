@@ -1958,8 +1958,7 @@ class EnsureServiceTest(unittest.TestCase):
         files = [(folder / "a.gguf", "http://hf/a.gguf"), (folder / "b.gguf", "http://hf/b.gguf")]
         self.ensure([False, True], files=files)
         self.assertEqual(self.commands[0],
-                         ["curl", "-fsSL", "--create-dirs", "--speed-limit", "1024", "--speed-time", "60",
-                          "-o", str(folder / "a.gguf.part"), "http://hf/a.gguf"])
+                         ["curl", "-fsSL", "--create-dirs", "-o", str(folder / "a.gguf.part"), "http://hf/a.gguf"])
         self.assertEqual([c[0] for c in self.commands].count("curl"), 1)
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a.gguf", "b.gguf"])
         self.assertEqual(self.commands[-1], ["docker", "start", "parakeet"])
@@ -2055,64 +2054,56 @@ class ServicesTest(unittest.TestCase):
 
 
 class EnsureTtsTest(unittest.TestCase):
-    def ensure(self, outcomes, config):
-        """ensure_tts with each service's start giving outcomes[name] (True, False, or an exception
-        to raise); return the services tried and the services warmed up."""
-        tried, warmed = [], []
+    """As talk-back's helper/main.ts starts up: Promise.all of both starts, then void warmUp(config)."""
 
+    def setUp(self):
+        self.tried, self.warmed, self.warm = [], [], threading.Semaphore(0)
+
+    def ensure(self, outcomes, config):
+        """ensure_tts with each service's start giving outcomes[name]: True, False, or an exception to raise."""
         def ensure_service(service, config):
-            tried.append(service["name"])
+            self.tried.append(service["name"])
             if isinstance(outcomes[service["name"]], Exception):
                 raise outcomes[service["name"]]
             return outcomes[service["name"]]
 
-        def thread(target, args, daemon):
-            return mock.Mock(start=lambda: target(*args))
+        def warm_up(service):
+            self.warmed.append(service["name"])
+            self.warm.release()
 
-        with mock.patch.object(speak, "ensure_service", ensure_service), \
-                mock.patch.object(speak, "warm_up", lambda service: warmed.append(service["name"])), \
-                mock.patch.object(speak.threading, "Thread", thread), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.object(speak, "ensure_service", ensure_service), mock.patch.object(speak, "warm_up", warm_up):
             speak.ensure_tts(config)
-        return tried, warmed
 
-    def test_qwen_and_parakeet_start_and_only_those_started_warm_up(self):
-        self.assertEqual(self.ensure({"qwen3-tts": True, "parakeet": False}, dict(speak.DEFAULTS)),
-                         (["qwen3-tts", "parakeet"], ["qwen3-tts"]))
-
-    def test_parakeet_failing_to_start_doesnt_stop_the_speech(self):
-        tried, _ = self.ensure({"qwen3-tts": False, "parakeet": RuntimeError("no GPU")}, dict(speak.DEFAULTS))
-        self.assertEqual(tried, ["qwen3-tts", "parakeet"])
-
-    def test_qwen_failing_to_start_raises(self):
-        with self.assertRaises(RuntimeError):
-            self.ensure({"qwen3-tts": RuntimeError("docker start failed"), "parakeet": True}, dict(speak.DEFAULTS))
-
-    def test_ensure_tts_doesnt_wait_for_parakeet(self):
-        release, finished, warmed = threading.Event(), threading.Event(), []
+    def test_qwen_and_parakeet_start_together(self):
+        both = threading.Barrier(2, timeout=2)
 
         def ensure_service(service, config):
-            if service["name"] == "parakeet":
-                release.wait(10)
-                finished.set()
+            both.wait()  # breaks if one only starts once the other is up
             return True
 
         with mock.patch.object(speak, "ensure_service", ensure_service), \
-                mock.patch.object(speak, "warm_up", lambda service: warmed.append(service["name"])):
+                mock.patch.object(speak, "warm_up", lambda service: None):
             speak.ensure_tts(dict(speak.DEFAULTS))
-            self.assertFalse(finished.is_set())  # returned while Parakeet is still starting
-            release.set()
-            for _ in range(100):
-                if "parakeet" in warmed:
-                    break
-                time.sleep(0.05)
-        self.assertIn("parakeet", warmed)
 
-    def test_a_failed_parakeet_warms_nothing_up(self):
-        _, warmed = self.ensure({"qwen3-tts": False, "parakeet": RuntimeError("no GPU")}, dict(speak.DEFAULTS))
-        self.assertEqual(warmed, [])
+    def test_both_are_warmed_up_every_time_even_when_already_running(self):
+        self.ensure({"qwen3-tts": False, "parakeet": False}, dict(speak.DEFAULTS))
+        for _ in range(2):
+            self.assertTrue(self.warm.acquire(timeout=2))
+        self.assertEqual(sorted(self.warmed), ["parakeet", "qwen3-tts"])
+
+    def test_parakeet_failing_to_start_stops_the_speech(self):
+        with self.assertRaisesRegex(RuntimeError, "no GPU"):
+            self.ensure({"qwen3-tts": False, "parakeet": RuntimeError("no GPU")}, dict(speak.DEFAULTS))
+        self.assertEqual(self.warmed, [])
+
+    def test_qwen_failing_to_start_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "docker start failed"):
+            self.ensure({"qwen3-tts": RuntimeError("docker start failed"), "parakeet": True}, dict(speak.DEFAULTS))
+        self.assertEqual(self.warmed, [])
 
     def test_kokoro_starts_only_kokoro_without_a_warm_up(self):
-        self.assertEqual(self.ensure({"kokoro-tts": True}, dict(KOKORO)), (["kokoro-tts"], []))
+        self.ensure({"kokoro-tts": True}, dict(KOKORO))
+        self.assertEqual((self.tried, self.warmed), (["kokoro-tts"], []))
 
 
 if __name__ == "__main__":
