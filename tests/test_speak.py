@@ -1,3 +1,4 @@
+import array
 import base64
 import contextlib
 import http.server
@@ -1664,6 +1665,42 @@ class BlocksTest(unittest.TestCase):
 
     def test_nothing_makes_no_blocks(self):
         self.assertEqual(self.texts(["", "  "]), [])
+
+
+def pcm_frame(sample):
+    """20 ms of 24 kHz s16 PCM, every sample the same."""
+    return array.array("h", [sample] * 480).tobytes()
+
+
+LOUD = pcm_frame(3000)  # about -21 dB
+SOFT = pcm_frame(100)  # about -50 dB: a quiet breath
+# A noise-like frame at about -30 dB: a sample that flips sign every step.
+HISS = array.array("h", [1000 if i % 2 else -1000 for i in range(480)]).tobytes()
+
+
+class SighGateTest(unittest.TestCase):
+    """Ported from talk-back's helper/sighGate.spec.ts."""
+
+    def gate(self, frames):
+        """Each frame's first sample after the gate, as L, s, h or . (silence)."""
+        gate = speak.SighGate()
+        pcm = b"".join(frames)
+        out = []
+        for at in range(0, len(pcm), 777):  # chunks that split frames
+            out += gate.push(pcm[at:at + 777])
+        out += gate.end()
+        audio = b"".join(out)
+        self.assertEqual(len(audio), len(pcm))
+        labels = {3000: "L", 100: "s", -1000: "h"}
+        return "".join(labels.get(array.array("h", audio[i * 960:i * 960 + 2])[0], ".") for i in range(len(frames)))
+
+    def test_a_sigh_of_360_ms_or_more_of_breathy_noise_is_silenced(self):
+        # One frame of voice doesn't break a sigh.
+        self.assertEqual(self.gate([LOUD, *[HISS] * 10, LOUD, *[HISS] * 10, LOUD]), "L" + "." * 21 + "L")
+
+    def test_an_s_in_a_word_and_a_quiet_breath_are_kept(self):
+        self.assertEqual(self.gate([LOUD, *[HISS] * 14, LOUD]), "L" + "h" * 14 + "L")
+        self.assertEqual(self.gate([LOUD, pcm_frame(0), *[SOFT] * 20, LOUD]), "L." + "s" * 20 + "L")
 
 
 if __name__ == "__main__":

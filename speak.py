@@ -17,6 +17,7 @@ import contextlib
 import glob
 import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -577,6 +578,77 @@ def blocks(deltas):
 
 def block_text(block):
     return " ".join(sentence for sentence, _ in block)
+
+
+# --- Silencing Qwen's sighs (ported from talk-back's helper/sighGate.ts) ----------
+
+# Qwen3-TTS sometimes breathes out loudly, up to -31 dB, in place of a word. A
+# sigh is noise-like for SIGH_FRAMES or more; the longest "s" or "sh" in a word
+# measured 280 ms. Up to GAP_FRAMES of other sound may break the noise.
+# Ordinary breaths are kept.
+FRAME = 960  # 20 ms of 24 kHz s16 PCM
+SILENT_DB = -70
+NOISY_CROSSINGS = 150
+SIGH_FRAMES = 18  # 360 ms
+GAP_FRAMES = 2
+
+
+def frame_level(frame):
+    samples = memoryview(frame).cast("h")  # native byte order: little-endian on x86 and ARM
+    return 10 * math.log10(sum(x * x for x in samples) / len(samples) / 32768 ** 2 + 1e-12)
+
+
+def zero_crossings(frame):
+    """How often the wave crosses zero in a frame: breath and hiss cross far more than a voice."""
+    samples = memoryview(frame).cast("h")
+    return sum((a >= 0) != (b >= 0) for a, b in zip(samples, samples[1:]))
+
+
+class SighGate:
+    """Silences sighs in one clip's PCM as it streams."""
+
+    def __init__(self):
+        self.rest = b""  # less than a frame
+        self.held = []  # a noisy run, held until it is known to be a sigh or not
+        self.gap = 0
+        self.in_sigh = False
+
+    def push(self, chunk):
+        """Audio safe to play now: a noisy run waits up to SIGH_FRAMES."""
+        data = self.rest + chunk
+        out, at = [], 0
+        while at + FRAME <= len(data):
+            frame = data[at:at + FRAME]
+            at += FRAME
+            noisy = frame_level(frame) > SILENT_DB and zero_crossings(frame) > NOISY_CROSSINGS
+            if self.in_sigh:
+                if noisy:
+                    out.append(bytes(FRAME))
+                else:
+                    self.in_sigh = False
+                    out.append(frame)
+            elif noisy:
+                self.held.append(frame)
+                self.gap = 0
+                if len(self.held) >= SIGH_FRAMES:
+                    out += [bytes(FRAME)] * len(self.held)
+                    self.held = []
+                    self.in_sigh = True
+            elif self.held and self.gap < GAP_FRAMES:
+                self.gap += 1
+                self.held.append(frame)
+            else:
+                out += self.held + [frame]
+                self.held = []
+                self.gap = 0
+        self.rest = data[at:]
+        return out
+
+    def end(self):
+        """The rest, once the clip has ended."""
+        out = self.held + [self.rest]
+        self.rest, self.held, self.gap, self.in_sigh = b"", [], 0, False
+        return out
 
 
 AUDIO_FORMAT = ["-f", "s16le", "-ar", "24000", "-ch_layout", "mono"]
