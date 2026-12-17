@@ -6,6 +6,7 @@ import io
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1383,6 +1384,79 @@ class PlayerCommandTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env), mock.patch.object(speak.os, "execvp") as execvp:
             speak.run_player()
         execvp.assert_called_once_with("mpv", speak.player_command("/s/plan.opus", False, "/s/mpv.sock"))
+
+    def test_the_live_fifo_is_read_as_raw_pcm_with_room_to_seek_back(self):
+        command = speak.player_command(speak.LIVE_AUDIO, paused=False, socket_path="/s/mpv.sock")
+        for flag in ("--demuxer=rawaudio", "--demuxer-rawaudio-rate=24000", "--demuxer-rawaudio-channels=mono",
+                     "--demuxer-rawaudio-format=s16le", "--cache=yes", "--demuxer-max-back-bytes=1GiB"):
+            self.assertIn(flag, command)
+        self.assertEqual(command[-1], str(speak.LIVE_AUDIO))
+
+    def test_the_live_player_loads_no_scripts_that_would_read_the_fifo_too(self):
+        # mpv-mpris opens the file as well; on a FIFO it took about half the audio.
+        self.assertIn("--load-scripts=no", speak.player_command(speak.LIVE_AUDIO, False, "/s/mpv.sock"))
+
+    def test_saved_audio_plays_as_a_file(self):
+        command = speak.player_command("/s/plan.opus", False, "/s/mpv.sock")
+        self.assertNotIn("--demuxer=rawaudio", command)
+        self.assertNotIn("--load-scripts=no", command)
+
+
+class FeedTest(unittest.TestCase):
+    def setUp(self):
+        self.fifo = Path(tempfile.mkdtemp()) / "live.pcm"
+        patch = mock.patch.object(speak, "FEED_WAIT", 5)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def player(self, keep=None):
+        """Read the FIFO in a thread, as mpv does; with keep, quit after that many bytes. Returns (bytes read, thread)."""
+        heard = bytearray()
+
+        def read():
+            with open(self.fifo, "rb") as fifo:
+                heard.extend(fifo.read(keep) if keep else fifo.read())
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        return heard, thread
+
+    def test_it_makes_a_fifo_in_place_of_whatever_was_there(self):
+        self.fifo.write_text("stale")
+        speak.Feed(self.fifo)
+        self.assertTrue(stat.S_ISFIFO(self.fifo.stat().st_mode))
+
+    def test_the_player_hears_every_chunk_in_order_then_the_end(self):
+        feed = speak.Feed(self.fifo)
+        feed.add(b"one")  # queued before the player opens
+        heard, thread = self.player()
+        feed.start()
+        feed.add(b"two")
+        feed.end()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "the player never saw the end")
+        self.assertEqual(bytes(heard), b"onetwo")
+
+    def test_a_player_that_quits_ends_the_feed_quietly(self):
+        feed = speak.Feed(self.fifo)
+        heard, thread = self.player(keep=3)
+        feed.start()
+        feed.add(b"one")
+        thread.join(5)
+        feed.add(b"\0" * 1_000_000)  # more than the pipe holds: the write fails with EPIPE
+        feed.end()
+        self.assertEqual(bytes(heard), b"one")
+
+    def test_with_no_player_it_gives_up_after_the_wait(self):
+        with mock.patch.object(speak, "FEED_WAIT", 0.2), contextlib.redirect_stderr(io.StringIO()) as note:
+            feed = speak.Feed(self.fifo)
+            feed.start()
+            feed.add(b"x")
+            started = time.monotonic()
+            feed.end()
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIn("never opened", note.getvalue())
+
 
 
 class PreparingLineTest(unittest.TestCase):

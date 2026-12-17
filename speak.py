@@ -15,6 +15,7 @@ detached worker so the herdr action returns at once.
 import base64
 import bisect
 import contextlib
+import errno
 import glob
 import http.client
 import io
@@ -973,6 +974,65 @@ class Recording:
             path.unlink(missing_ok=True)  # finish() may have failed after writing some
 
 
+# A FIFO the player reads a render's PCM from as it is made; its captions so far are live.lrc beside it.
+LIVE_AUDIO = STATE_DIR / "live.pcm"
+# How long a feed waits for the player to open the FIFO before giving up on playing it.
+FEED_WAIT = 10
+# mpv on LIVE_AUDIO: AUDIO_FORMAT's raw PCM, cached so seeking back works while it still grows.
+# Scripts such as mpv-mpris open the file too, and on a FIFO what they read is audio lost.
+LIVE_PLAYER = [
+    "--demuxer=rawaudio", "--demuxer-rawaudio-rate=24000", "--demuxer-rawaudio-channels=mono",
+    "--demuxer-rawaudio-format=s16le", "--cache=yes", "--demuxer-max-back-bytes=1GiB", "--load-scripts=no",
+]
+
+
+class Feed:
+    """Writes a render's PCM into the player's FIFO from a thread, as each block is made.
+
+    Rendering never waits on the player: a paused mpv still reads ahead, and
+    one that quits, or doesn't open the FIFO within FEED_WAIT, just ends the feed.
+    """
+
+    def __init__(self, fifo):
+        self.fifo = Path(fifo)
+        self.chunks = queue.Queue()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.fifo.unlink(missing_ok=True)
+        os.mkfifo(self.fifo)
+
+    def add(self, audio):
+        self.chunks.put(audio)
+
+    def start(self):
+        self.thread.start()
+
+    def end(self):
+        """Write what is queued, then close the FIFO, which the player takes as the end."""
+        self.chunks.put(None)
+        self.thread.join()
+
+    def run(self):
+        deadline = time.monotonic() + FEED_WAIT
+        while True:
+            try:
+                # Without O_NONBLOCK this would wait forever for a player that never came.
+                fd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as error:
+                if error.errno != errno.ENXIO or time.monotonic() > deadline:
+                    print(f"the player never opened {self.fifo}: {error!r}", file=sys.stderr)
+                    return
+                time.sleep(0.1)
+        os.set_blocking(fd, True)
+        try:
+            with open(fd, "wb") as out:
+                while (audio := self.chunks.get()) is not None:
+                    out.write(audio)
+                    out.flush()
+        except BrokenPipeError:
+            pass  # the player quit; the recording is still saved
+
+
 def spoken_dir(config):
     """Where spoken plans are saved: outside every project, so agents don't read them as plans."""
     if config.get("spokenDir"):
@@ -1533,6 +1593,8 @@ def player_command(audio, paused, socket_path):
         "--term-status-msg=${?pause==yes:Paused }${time-pos} / ${duration}",
         f"--input-ipc-server={socket_path}",
     ]
+    if Path(audio).suffix == ".pcm":
+        command += LIVE_PLAYER
     if paused:
         command.append("--pause")
     return command + [str(audio)]
