@@ -15,6 +15,7 @@ detached worker so the herdr action returns at once.
 import base64
 import contextlib
 import glob
+import http.client
 import io
 import itertools
 import json
@@ -385,7 +386,8 @@ def ensure_service(service, config):
         # To a .part first, so a cut-off download is never taken for the model.
         part = path.with_name(path.name + ".part")
         result = subprocess.run(
-            ["curl", "-fsSL", "--create-dirs", "-o", str(part), url], capture_output=True, text=True, check=False,
+            ["curl", "-fsSL", "--create-dirs",
+             "--speed-limit", "1024", "--speed-time", "60", "-o", str(part), url], capture_output=True, text=True, check=False,
         )
         if result.returncode != 0:
             raise RuntimeError(f"Downloading {url} failed: {result.stderr.strip()[-300:]}")
@@ -428,16 +430,23 @@ def ensure_tts(config):
     if config["engine"] == "kokoro":
         ensure_service(kokoro_service(config), config)
         return
-    for service, required in ((qwen_service(config), True), (parakeet_service(config), False)):
-        try:
-            started = ensure_service(service, config)
-        except (OSError, RuntimeError) as error:
-            if required:
-                raise
-            print(f"captions fall back to a line a block: {error!r}", file=sys.stderr)
-            continue
-        if started:
-            threading.Thread(target=warm_up, args=(service,), daemon=True).start()
+    started = ensure_service(qwen_service(config), config)
+    if started:
+        threading.Thread(target=warm_up, args=(qwen_service(config),), daemon=True).start()
+    # Parakeet only times captions, so a slow or broken start must not hold the speech up.
+    threading.Thread(target=start_parakeet, args=(config,), daemon=True).start()
+
+
+def start_parakeet(config):
+    """Start Parakeet and warm it up if this started it, logging a failure."""
+    service = parakeet_service(config)
+    try:
+        started = ensure_service(service, config)
+    except (OSError, RuntimeError) as error:
+        print(f"captions fall back to a line a block: {error!r}", file=sys.stderr)
+        return
+    if started:
+        warm_up(service)
 
 
 # --- Turning it into speech --------------------------------------------------
@@ -818,7 +827,7 @@ def segment_starts(pcm, config):
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             return [float(segment["start"]) for segment in json.load(response)["segments"]]
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except Exception as error:  # noqa: BLE001 - a best-effort probe: any failure means no times
         print(f"no caption times from Parakeet: {error!r}", file=sys.stderr)
         return None
 
@@ -1146,7 +1155,7 @@ def worker_plan(path):
             notify("Speak: preparing the plan", "It plays once the audio is ready. Press the key again to cancel.")
             try:
                 render(text, config, base, timeout=config["planRewriteTimeout"])
-            except (OSError, RuntimeError) as error:
+            except (OSError, RuntimeError, http.client.HTTPException) as error:
                 if isinstance(error, urllib.error.URLError):
                     notify("Speak: TTS failed", f"{config['baseUrl']}: {error}")
                     return
@@ -1221,7 +1230,7 @@ def prepare_selection(text, cwd, label):
         notify(f"Speak: preparing {label}", "It plays once the audio is ready. Press the key again to cancel.")
         try:
             render(text, config, base, prompt=PLAN_PROMPT, timeout=config["rewriteTimeout"], keep_source=True)
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, http.client.HTTPException) as error:
             if isinstance(error, urllib.error.URLError):
                 notify("Speak: TTS failed", f"{config['baseUrl']}: {error}")
             else:

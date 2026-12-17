@@ -70,7 +70,7 @@ The `127.0.0.1` port bindings keep both APIs on this computer. Confirm they are 
 
 ### Use Kokoro instead
 
-Set `"engine": "kokoro"` in `config.json` (see Configure) to speak through a [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI) server at `http://127.0.0.1:8880/v1`, as the plugin did before. Captions then come from Kokoro's `/dev/captioned_speech` word timings, and the plugin starts the `kokoro-tts` container, waiting up to two minutes. When it creates the container, it picks the image from the GPU's compute capability: `ghcr.io/remsky/kokoro-fastapi-gpu:latest-cu128` for an RTX 50-series or other Blackwell GPU, `ghcr.io/remsky/kokoro-fastapi-gpu:latest` for an RTX 30 or 40 series. To start it yourself:
+Set `"engine": "kokoro"` in `config.json` (see Configure) to speak through a [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI) server at `http://127.0.0.1:8880/v1`, as the plugin did before. A `config.json` that points `baseUrl` at Kokoro must also set `"engine": "kokoro"`, since the engine alone decides the request. Captions then come from Kokoro's `/dev/captioned_speech` word timings, and the plugin starts the `kokoro-tts` container, waiting up to two minutes. When it creates the container, it picks the image from the GPU's compute capability: `ghcr.io/remsky/kokoro-fastapi-gpu:latest-cu128` for an RTX 50-series or other Blackwell GPU, `ghcr.io/remsky/kokoro-fastapi-gpu:latest` for an RTX 30 or 40 series. To start it yourself:
 
 ```bash
 docker run -d --name kokoro-tts --restart unless-stopped \

@@ -1033,6 +1033,15 @@ class WorkerSelectionTest(unittest.TestCase):
         used["show_selection"].assert_not_called()
         self.assertEqual(self.saved(), [])
 
+    def test_a_stream_cut_off_mid_reply_is_reported(self):
+        def cut(text, config):
+            raise speak.http.client.IncompleteRead(b"")
+
+        used = self.run_worker(synthesize_captioned=cut)
+        self.assertEqual(used["notify"].call_args.args[0], "Speak: couldn't prepare the selection")
+        used["show_selection"].assert_not_called()
+        self.assertEqual(self.saved(), [])
+
     def test_a_speech_server_not_starting_is_reported(self):
         def fails(config):
             raise RuntimeError("docker start failed")
@@ -1814,6 +1823,13 @@ class ParakeetTest(unittest.TestCase):
             url, _ = fake_server(self, b'{"text": "One."}')
             self.assertIsNone(speak.segment_starts(self.PCM, dict(speak.DEFAULTS, parakeetUrl=url)))
 
+    def test_a_reply_cut_off_mid_stream_gives_none(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.side_effect = speak.http.client.IncompleteRead(b"")
+        with mock.patch.object(speak.urllib.request, "urlopen", return_value=response), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(speak.segment_starts(self.PCM, dict(speak.DEFAULTS)))
+
     def test_one_segment_a_sentence_times_each_sentence(self):
         self.assertEqual(speak.segment_captions(["One.", "Two\nthree."], [0.0, 0.62]),
                          [(0.0, "One."), (0.62, "Two three.")])
@@ -1912,7 +1928,8 @@ class EnsureServiceTest(unittest.TestCase):
         files = [(folder / "a.gguf", "http://hf/a.gguf"), (folder / "b.gguf", "http://hf/b.gguf")]
         self.ensure([False, True], files=files)
         self.assertEqual(self.commands[0],
-                         ["curl", "-fsSL", "--create-dirs", "-o", str(folder / "a.gguf.part"), "http://hf/a.gguf"])
+                         ["curl", "-fsSL", "--create-dirs", "--speed-limit", "1024", "--speed-time", "60",
+                          "-o", str(folder / "a.gguf.part"), "http://hf/a.gguf"])
         self.assertEqual([c[0] for c in self.commands].count("curl"), 1)
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a.gguf", "b.gguf"])
         self.assertEqual(self.commands[-1], ["docker", "start", "parakeet"])
@@ -2039,6 +2056,30 @@ class EnsureTtsTest(unittest.TestCase):
     def test_qwen_failing_to_start_raises(self):
         with self.assertRaises(RuntimeError):
             self.ensure({"qwen3-tts": RuntimeError("docker start failed"), "parakeet": True}, dict(speak.DEFAULTS))
+
+    def test_ensure_tts_doesnt_wait_for_parakeet(self):
+        release, finished, warmed = threading.Event(), threading.Event(), []
+
+        def ensure_service(service, config):
+            if service["name"] == "parakeet":
+                release.wait(10)
+                finished.set()
+            return True
+
+        with mock.patch.object(speak, "ensure_service", ensure_service), \
+                mock.patch.object(speak, "warm_up", lambda service: warmed.append(service["name"])):
+            speak.ensure_tts(dict(speak.DEFAULTS))
+            self.assertFalse(finished.is_set())  # returned while Parakeet is still starting
+            release.set()
+            for _ in range(100):
+                if "parakeet" in warmed:
+                    break
+                time.sleep(0.05)
+        self.assertIn("parakeet", warmed)
+
+    def test_a_failed_parakeet_warms_nothing_up(self):
+        _, warmed = self.ensure({"qwen3-tts": False, "parakeet": RuntimeError("no GPU")}, dict(speak.DEFAULTS))
+        self.assertEqual(warmed, [])
 
     def test_kokoro_starts_only_kokoro_without_a_warm_up(self):
         self.assertEqual(self.ensure({"kokoro-tts": True}, dict(KOKORO)), (["kokoro-tts"], []))
