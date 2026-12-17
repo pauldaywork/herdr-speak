@@ -480,6 +480,7 @@ class WorkerPlanTest(unittest.TestCase):
             synthesize=fake_synthesize,
             synthesize_captioned=fake_captioned,
             rewrite_stream=self.fake_rewrite,
+            FEED_WAIT=0.1,
         )
         fakes.update(patches)
         mocks = dict(play_file=mock.DEFAULT, show_plan=mock.DEFAULT, open_player=mock.DEFAULT,
@@ -494,14 +495,15 @@ class WorkerPlanTest(unittest.TestCase):
     def titles(self, notify):
         return [call.args[0] for call in notify.call_args_list]
 
-    def test_a_spinner_shows_while_the_plan_prepares_and_closes_before_it_opens(self):
+    def test_the_plan_opens_in_place_of_the_spinner_while_it_renders(self):
         order = []
         used = self.run_worker(
             show_preparing=mock.Mock(side_effect=lambda label: order.append(("spinner", label))),
             close_preparing=mock.Mock(side_effect=lambda: order.append(("close",))),
             show_plan=mock.Mock(side_effect=lambda path: order.append(("plan",))),
         )
-        self.assertEqual(order, [("spinner", "the plan"), ("close",), ("plan",)])
+        # show_plan closes the spinner pane itself; preparing() closes it again, a no-op, on the way out.
+        self.assertEqual(order, [("spinner", "the plan"), ("plan",), ("close",)])
         used["open_player"].assert_called_once()
 
     def test_first_play_rewrites_with_the_plan_prompt_and_saves_outside_the_project(self):
@@ -512,13 +514,14 @@ class WorkerPlanTest(unittest.TestCase):
         self.assertTrue(self.audio.exists())
         self.assertEqual(sorted(p.name for p in (self.tmp / "proj").iterdir()), ["plan.md"])
 
-    def test_first_play_renders_the_audio_then_shows_the_plan_and_plays_it(self):
+    def test_first_play_shows_the_plan_and_plays_it_before_the_audio_is_saved(self):
         def open_player(path, audio, paused):
-            self.assertTrue(audio.exists(), "the player opened before the audio was saved")
+            self.assertFalse(self.audio.exists(), "the player waited for the whole recording")
 
         player = mock.Mock(side_effect=open_player)
         used = self.run_worker(open_player=player)
         player.assert_called_once()
+        self.assertTrue(self.audio.exists())
         used["play"].assert_not_called()
         used["show_plan"].assert_called_once_with(str(self.source.resolve()))
         self.assertEqual(self.titles(used["notify"]), ["Speak: preparing the plan"])
@@ -526,7 +529,7 @@ class WorkerPlanTest(unittest.TestCase):
     def test_the_player_starts_playing(self):
         player = mock.Mock()
         self.run_worker(open_player=player)
-        player.assert_called_once_with(str(self.source.resolve()), self.audio, paused=False)
+        player.assert_called_once_with(str(self.source.resolve()), speak.LIVE_AUDIO, paused=False)
 
     def test_second_play_of_an_unchanged_file_replays_the_saved_audio(self):
         self.run_worker()
@@ -575,7 +578,7 @@ class WorkerPlanTest(unittest.TestCase):
         self.audio.write_bytes(b"not audio")
         used = self.run_worker(play_file=speak.play_file)
         self.assertEqual(self.titles(used["notify"])[0], "Speak: couldn't replay the saved audio")
-        used["open_player"].assert_called_once_with(str(self.source.resolve()), self.audio, paused=False)
+        used["open_player"].assert_called_once_with(str(self.source.resolve()), speak.LIVE_AUDIO, paused=False)
         self.assertEqual(len(self.prompts), 2)
         replayed = self.tmp / "played.pcm"
         speak.play_file(self.audio, dict(self.config, player=["sh", "-c", f"cat > '{replayed}'"]))
@@ -718,6 +721,94 @@ class RenderTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.render(lambda text, config, prompt, timeout: iter([]))
         self.assertEqual(list(self.base.parent.iterdir()), [])
+
+
+class RecordingTest(unittest.TestCase):
+    def test_the_source_is_saved_at_the_start_and_removed_on_abort(self):
+        base = Path(tempfile.mkdtemp()) / "proj" / "selection-1"
+        recording = speak.Recording(base, source="Picked text.")
+        recording.start()
+        self.assertEqual(speak.spoken_file(base, ".txt").read_text(), "Picked text.")
+        recording.abort()
+        self.assertEqual(list(base.parent.iterdir()), [])
+
+
+class RenderLiveTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.base = self.tmp / "proj" / "plan"
+        self.events = []
+        self.reader = None
+        for patch in (mock.patch.object(speak, "LIVE_AUDIO", self.tmp / "live.pcm"),
+                      mock.patch.object(speak, "FEED_WAIT", 5)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def speech(self, count):
+        """A stand-in for kokoro_speech: count blocks of 0.1 s each, block n's PCM all bytes of n."""
+        def speech(deltas, config):
+            for n in range(1, count + 1):
+                self.events.append(f"block {n}")
+                yield f"Block {n}.", bytes([n]) * 4800, [(0.0, f"Block {n}.")]
+        return speech
+
+    def show(self):
+        """Note what is there when the panes open, and start a player on the FIFO, as mpv would."""
+        self.events.append("show")
+        self.at_show = {
+            "lyrics": (self.tmp / "live.lrc").read_text(),
+            "saved": sorted(p.name for p in self.base.parent.iterdir()),
+        }
+        self.heard = bytearray()
+
+        def play():
+            with open(self.tmp / "live.pcm", "rb") as fifo:
+                self.heard.extend(fifo.read())
+
+        self.reader = threading.Thread(target=play, daemon=True)
+        self.reader.start()
+
+    def render(self, count, keep_source=False, show=True):
+        with mock.patch.multiple(speak, kokoro_speech=self.speech(count),
+                                 rewrite_stream=lambda text, config, prompt, timeout: iter([])):
+            speak.render("# Plan", dict(KOKORO), self.base, timeout=5, keep_source=keep_source,
+                         show=self.show if show else None)
+        if self.reader:
+            self.reader.join(5)
+            self.assertFalse(self.reader.is_alive(), "the player never saw the end")
+
+    def test_the_panes_open_after_two_blocks_while_the_rest_renders(self):
+        self.render(3)
+        self.assertEqual(self.events, ["block 1", "block 2", "show", "block 3"])
+
+    def test_the_player_hears_every_block_in_order_then_the_end(self):
+        self.render(3)
+        self.assertEqual(bytes(self.heard), b"\1" * 4800 + b"\2" * 4800 + b"\3" * 4800)
+
+    def test_the_live_captions_grow_with_each_block_and_end_as_the_saved_ones(self):
+        self.render(3)
+        self.assertEqual(self.at_show["lyrics"], "[00:00.00]Block 1.\n[00:00.10]Block 2.\n")
+        saved = speak.spoken_file(self.base, ".lrc").read_text()
+        self.assertEqual(saved, "[00:00.00]Block 1.\n[00:00.10]Block 2.\n[00:00.20]Block 3.\n")
+        self.assertEqual((self.tmp / "live.lrc").read_text(), saved)
+
+    def test_a_text_shorter_than_the_head_start_opens_the_panes_when_it_ends(self):
+        self.render(1)
+        self.assertEqual(self.events, ["block 1", "show"])
+        self.assertEqual(bytes(self.heard), b"\1" * 4800)
+
+    def test_the_saved_files_appear_only_once_everything_has_rendered(self):
+        self.render(3, keep_source=True)
+        self.assertIn("plan.txt", self.at_show["saved"])
+        for name in ("plan.md", "plan.lrc", "plan.opus"):
+            self.assertNotIn(name, self.at_show["saved"])
+        for suffix in (".md", ".lrc", ".opus"):
+            self.assertTrue(speak.spoken_file(self.base, suffix).exists(), suffix)
+
+    def test_without_show_nothing_plays_live(self):
+        self.render(3, show=False)
+        self.assertFalse((self.tmp / "live.pcm").exists())
+        self.assertTrue(speak.spoken_file(self.base, ".opus").exists())
 
 
 class CaptionLinesTest(unittest.TestCase):
@@ -959,7 +1050,7 @@ class WorkerSelectionTest(unittest.TestCase):
 
     def run_worker(self, **patches):
         fakes = dict(load_config=lambda: self.config, ensure_tts=lambda config: None,
-                     synthesize_captioned=fake_captioned, rewrite_stream=self.fake_rewrite)
+                     synthesize_captioned=fake_captioned, rewrite_stream=self.fake_rewrite, FEED_WAIT=0.1)
         fakes.update(patches)
         mocks = {name: mock.DEFAULT for name in ("show_selection", "notify", "show_preparing", "close_preparing")
                  if name not in patches}
@@ -989,14 +1080,16 @@ class WorkerSelectionTest(unittest.TestCase):
         self.run_worker()
         self.assertEqual(self.rewrites, [(self.SELECTED, speak.PLAN_PROMPT, 60)])
 
-    def test_shows_the_panes_once_the_audio_is_saved(self):
+    def test_shows_the_panes_with_the_selection_saved_before_the_audio(self):
         def show(base):
-            self.assertTrue(speak.spoken_file(base, ".opus").exists(), "the panes opened before the audio was saved")
+            self.assertEqual(speak.spoken_file(base, ".txt").read_text(), self.SELECTED)
+            self.assertFalse(speak.spoken_file(base, ".opus").exists(), "the panes waited for the whole recording")
 
         shown = mock.Mock(side_effect=show)
         used = self.run_worker(show_selection=shown)
         [call] = shown.call_args_list
         self.assertRegex(call.args[0].name, r"^selection-\d{4}-\d\d-\d\d-\d{6}$")
+        self.assertTrue(speak.spoken_file(call.args[0], ".opus").exists())
         self.assertEqual([c.args[0] for c in used["notify"].call_args_list], ["Speak: preparing the selection"])
 
     def test_a_failed_rewrite_is_reported_and_saves_and_shows_nothing(self):
@@ -1009,14 +1102,14 @@ class WorkerSelectionTest(unittest.TestCase):
         used["show_selection"].assert_not_called()
         self.assertEqual(used["notify"].call_args.args, ("Speak: couldn't prepare the selection", "claude exited 1"))
 
-    def test_a_spinner_shows_while_preparing_and_closes_before_the_panes_open(self):
+    def test_the_panes_open_in_place_of_the_spinner(self):
         order = []
         self.run_worker(
             show_preparing=mock.Mock(side_effect=lambda label: order.append(("spinner", label))),
             close_preparing=mock.Mock(side_effect=lambda: order.append(("close",))),
             show_selection=mock.Mock(side_effect=lambda base: order.append(("panes",))),
         )
-        self.assertEqual(order, [("spinner", "the selection"), ("close",), ("panes",)])
+        self.assertEqual(order, [("spinner", "the selection"), ("panes",), ("close",)])
 
     def test_the_spinner_closes_when_preparing_fails(self):
         def broken(text, config, prompt, timeout):
@@ -1070,7 +1163,7 @@ class WorkerAnswerTest(unittest.TestCase):
 
     def run_worker(self, path=None, **patches):
         fakes = dict(load_config=lambda: self.config, ensure_tts=lambda config: None,
-                     synthesize_captioned=fake_captioned, rewrite_stream=self.fake_rewrite)
+                     synthesize_captioned=fake_captioned, rewrite_stream=self.fake_rewrite, FEED_WAIT=0.1)
         fakes.update(patches)
         mocks = {name: mock.DEFAULT for name in ("show_selection", "notify", "show_preparing", "close_preparing")
                  if name not in patches}
@@ -1129,10 +1222,12 @@ class PanesTest(unittest.TestCase):
             mock.patch.dict(os.environ, self.env),
             mock.patch.object(speak, "PANES_FILE", self.tmp / "panes.json"),
             mock.patch.object(speak, "player_socket", return_value=Path("/s/mpv.sock")),
+            mock.patch.object(speak, "LIVE_AUDIO", self.tmp / "live.pcm"),
         ]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
+        (self.tmp / "live.lrc").write_text("[00:00.00]Hi.\n")
 
     def calls(self, prefix=""):
         return [line for line in self.log.read_text().splitlines() if line.startswith(prefix)]
@@ -1305,9 +1400,9 @@ class PanesTest(unittest.TestCase):
             "plugin pane open --plugin speak --entrypoint plan-view --placement split --direction right"
             f" --cwd {folder} --env SPEAK_PLAN={folder}/selection-1.txt --no-focus --target-pane w2",
             "plugin pane open --plugin speak --entrypoint captions --placement split --direction down"
-            f" --cwd {folder} --env SPEAK_LYRICS={folder}/selection-1.lrc --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p1",
+            f" --cwd {folder} --env SPEAK_LYRICS={self.tmp}/live.lrc --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p1",
             "plugin pane open --plugin speak --entrypoint plan-player --placement split --direction down"
-            f" --cwd {folder} --env SPEAK_AUDIO={folder}/selection-1.opus --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p2",
+            f" --cwd {folder} --env SPEAK_AUDIO={self.tmp}/live.pcm --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p2",
         ])
         entry = {"plan": f"{folder}/selection-1.txt"}
         self.assertEqual(json.loads(speak.PANES_FILE.read_text()), {

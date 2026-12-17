@@ -896,7 +896,8 @@ def spoken_file(base, suffix):
 class Recording:
     """Saves spoken text, its captions and its audio as <base>.md, .lrc and .opus.
 
-    With source, the text that was rewritten is saved too, as <base>.txt.
+    With source, the text that was rewritten is saved too, as <base>.txt, from the
+    start, so the text pane can show it while the rest renders.
     Audio is encoded to <base>.opus.part as it is written, and every file
     appears only on finish(), so a stopped run never leaves a partial file that
     a later replay would trust.
@@ -919,6 +920,8 @@ class Recording:
 
     def start(self):
         self.base.parent.mkdir(parents=True, exist_ok=True)
+        if self.source is not None:
+            self.raw.write_text(self.source)
         self.encoder = subprocess.Popen(
             [
                 "ffmpeg", "-y", "-loglevel", "error", *AUDIO_FORMAT, "-i", "-",
@@ -951,8 +954,6 @@ class Recording:
         if self.encoder.wait() != 0:
             raise RuntimeError(f"ffmpeg exited {self.encoder.returncode} saving {self.audio}")
         # Replay trusts the audio, so it must be the last file to appear.
-        if self.source is not None:
-            self.raw.write_text(self.source)
         self.text.write_text("\n\n".join(self.parts) + "\n")
         self.lyrics.write_text(lrc_text(self.captions))
         # A SIGTERM between the rename and the flag would make abort() keep only the audio.
@@ -1194,31 +1195,61 @@ def qwen_speech(deltas, config):
         pause = PARAGRAPH_PAUSE_MS if block[-1][1] else SENTENCE_PAUSE_MS
 
 
-def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=False):
-    """Rewrite text for listening and save the speech as <base>.md, .lrc and .opus, unplayed.
+# Playback waits for this many blocks: a head start, so it doesn't catch up with rendering and stall.
+HEAD_START_BLOCKS = 2
 
-    With keep_source, text itself is saved as <base>.txt. Raises when the
-    rewrite or the TTS fails, and then saves nothing.
+
+def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=False, show=None):
+    """Rewrite text for listening and save the speech as <base>.md, .lrc and .opus.
+
+    With show, the speech also plays while it renders. Once HEAD_START_BLOCKS
+    blocks are ready, or the text ends first, show() opens the panes on
+    LIVE_AUDIO. Every block's PCM then goes to the player through that FIFO,
+    and the captions so far to the .lrc beside it. With keep_source, text
+    itself is saved as <base>.txt from the start. Raises when the rewrite or
+    the TTS fails, and then saves nothing.
     """
     speech = kokoro_speech if config["engine"] == "kokoro" else qwen_speech
     recording = Recording(base, source=text if keep_source else None)
-    recording.start()
+    feed = Feed(LIVE_AUDIO) if show else None
+    lyrics = LIVE_AUDIO.with_suffix(".lrc")
+    playing = False
+
+    def play():
+        nonlocal playing
+        playing = True
+        show()
+        feed.start()
+
     try:
+        recording.start()
         for chunk, audio, captions in speech(rewrite_stream(text, config, prompt, timeout), config):
             recording.add_text(chunk, captions)
             recording.write(audio)
+            if feed:
+                feed.add(audio)
+                # Replaced whole, so the captions pane never reads half a file.
+                partial = lyrics.with_name(lyrics.name + ".part")
+                partial.write_text(lrc_text(recording.captions))
+                partial.replace(lyrics)
+                if len(recording.parts) == HEAD_START_BLOCKS:
+                    play()
         if not recording.parts:
             raise RuntimeError("the rewrite was empty")
+        if feed and not playing:
+            play()
         recording.finish()
         if not recording.finished:
             raise RuntimeError(f"couldn't save {recording.audio}")
+        if feed:
+            feed.end()
     finally:
         if not recording.finished:
             recording.abort()
 
 
 def worker_plan(path):
-    """Prepare a plan's audio, then show the plan with a player that plays it.
+    """Prepare a plan's audio, showing the plan with a player that plays it from its first blocks.
 
     A plan whose saved audio is newer than the file is replayed as it is.
     """
@@ -1238,6 +1269,11 @@ def worker_plan(path):
     except (OSError, UnicodeDecodeError) as error:
         notify("Speak: can't read the plan", str(error))
         return
+
+    def show():
+        show_plan(str(source))
+        open_player(str(source), LIVE_AUDIO, paused=False)
+
     with preparing("the plan"):
         try:
             ensure_tts(config)
@@ -1245,21 +1281,19 @@ def worker_plan(path):
             notify("Speak: couldn't start the speech server", str(error))
             return
         if config["rewrite"]:
-            notify("Speak: preparing the plan", f"It plays once the audio is ready. {cancel_hint('the plan')}")
+            notify("Speak: preparing the plan",
+                   f"It starts playing once its first blocks are ready. {cancel_hint('the plan')}")
             try:
-                render(text, config, base, timeout=config["planRewriteTimeout"])
+                render(text, config, base, timeout=config["planRewriteTimeout"], show=show)
+                return
             except (OSError, RuntimeError, http.client.HTTPException) as error:
                 if isinstance(error, urllib.error.URLError):
                     notify("Speak: TTS failed", f"{config['baseUrl']}: {error}")
                     return
                 print(f"rewrite failed, reading cleaned text instead: {error!r}", file=sys.stderr)
     show_plan(str(source))
-    audio = saved_audio(source, base)
-    if audio:
-        open_player(str(source), audio, paused=False)
-    else:
-        # The cleaned text is a degraded fallback, so it is streamed and never saved.
-        say_cleaned(text, config)
+    # The cleaned text is a degraded fallback, so it is streamed and never saved.
+    say_cleaned(text, config)
 
 
 # --- Speaking a selection ------------------------------------------------------
@@ -1308,7 +1342,7 @@ def worker_answer(path):
 
 
 def prepare_selection(text, cwd, label):
-    """Rewrite text and save its speech as a selection of cwd's project, then show it with captions and a player.
+    """Rewrite text and save its speech as a selection of cwd's project, shown with captions and a player as it renders.
 
     label says what is preparing, such as "the selection".
     """
@@ -1320,16 +1354,16 @@ def prepare_selection(text, cwd, label):
         except (OSError, RuntimeError) as error:
             notify("Speak: couldn't start the speech server", str(error))
             return
-        notify(f"Speak: preparing {label}", f"It plays once the audio is ready. {cancel_hint(label)}")
+        notify(f"Speak: preparing {label}", f"It starts playing once its first blocks are ready. {cancel_hint(label)}")
         try:
-            render(text, config, base, prompt=PLAN_PROMPT, timeout=config["rewriteTimeout"], keep_source=True)
+            render(text, config, base, prompt=PLAN_PROMPT, timeout=config["rewriteTimeout"], keep_source=True,
+                   show=lambda: show_selection(base))
         except (OSError, RuntimeError, http.client.HTTPException) as error:
             if isinstance(error, urllib.error.URLError):
                 notify("Speak: TTS failed", f"{config['baseUrl']}: {error}")
             else:
                 notify(f"Speak: couldn't prepare {label}", str(error))
             return
-    show_selection(base)
 
 
 # --- Picking a plan ------------------------------------------------------------
@@ -1694,7 +1728,7 @@ def run_preparing():
 
 
 def show_selection(base):
-    """Show a selection's original text, live captions and player in a column beside the key pane.
+    """Show a selection's original text, live captions and player in a column beside the key pane, the player on LIVE_AUDIO as it renders.
 
     They replace any plan or selection panes already open, taking the plan,
     captions and player roles, and a plan picked later replaces them.
@@ -1709,7 +1743,7 @@ def show_selection(base):
         panes["plan"] = {"pane": view, "plan": text}
     save_panes(panes)
     if view:
-        open_player(text, spoken_file(base, ".opus"), paused=False)
+        open_player(text, LIVE_AUDIO, paused=False)
 
 
 LRC_LINE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
