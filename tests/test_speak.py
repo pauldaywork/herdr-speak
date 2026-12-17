@@ -27,6 +27,9 @@ sys.path.insert(0, str(ROOT))
 
 import speak  # noqa: E402
 
+# Settings for the tests of Kokoro's path: captioned speech and word timings.
+KOKORO = dict(speak.DEFAULTS, **speak.KOKORO_DEFAULTS)
+
 FAKE_CLAUDE = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_ARGS"
 cat > /dev/null
@@ -78,6 +81,48 @@ KOKORO_WORDS = [
         ("stop", 4.27), ("!", 4.78), ("Why", 4.92), ("?", 5.58),
     ]
 ]
+
+
+class LoadConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.config_dir = Path(tempfile.mkdtemp())
+        (self.home / ".pi").mkdir()
+        (self.home / ".pi" / "speak.json").write_text(json.dumps({"providers": {"openai-compatible": {
+            "baseUrl": "http://127.0.0.1:8880/v1", "model": "kokoro", "voice": "af_heart", "rate": 1.2,
+        }}}))
+
+    def load(self, own=None):
+        if own is not None:
+            (self.config_dir / "config.json").write_text(json.dumps(own))
+        with mock.patch.object(speak, "CONFIG_DIR", self.config_dir), \
+                mock.patch.object(speak.Path, "home", return_value=self.home):
+            return speak.load_config()
+
+    def test_without_config_json_qwen_speaks_with_talk_backs_settings(self):
+        config = self.load()
+        self.assertEqual(config["engine"], "qwen")
+        self.assertEqual((config["baseUrl"], config["model"], config["voice"]),
+                         ("http://127.0.0.1:8881/v1", "qwen3-tts", "dylan"))
+        self.assertEqual(config["instructions"], speak.WARM_TONE)
+        self.assertEqual((config["language"], config["subtalkerTopK"], config["seed"]), ("English", 20, None))
+        self.assertEqual(config["parakeetUrl"], "http://127.0.0.1:5092")
+        self.assertEqual((config["container"], config["startTimeout"]), ("qwen3-tts", 300))
+        self.assertEqual(config["image"],
+                         "ghcr.io/serveurpersocom/qwentts.cpp:cuda13-2edb35f87b709a070b2d5379f77e5c52a1daa585")
+
+    def test_the_kokoro_engine_reads_the_pi_voice_settings(self):
+        config = self.load({"engine": "kokoro"})
+        self.assertEqual((config["baseUrl"], config["model"], config["voice"], config["speed"]),
+                         ("http://127.0.0.1:8880/v1", "kokoro", "af_heart", 1.2))
+        self.assertEqual((config["container"], config["image"], config["startTimeout"]), ("kokoro-tts", None, 120))
+
+    def test_config_json_overrides_the_defaults_and_pi(self):
+        self.assertEqual(self.load({"engine": "kokoro", "voice": "af_sky"})["voice"], "af_sky")
+        self.assertEqual(self.load({"voice": "ryan"})["voice"], "ryan")
+
+    def test_a_config_json_that_isnt_an_object_is_ignored(self):
+        self.assertEqual(self.load([1, 2])["engine"], "qwen")
 
 
 class PlayTest(unittest.TestCase):
@@ -362,7 +407,7 @@ class WorkerPlanTest(unittest.TestCase):
         past = time.time() - 60
         os.utime(self.source, (past, past))
         self.config = dict(
-            speak.DEFAULTS,
+            KOKORO,
             spokenDir=str(self.tmp / "spoken"),
             player=["sh", "-c", "cat > /dev/null"],
         )
@@ -486,7 +531,7 @@ class WorkerPlanTest(unittest.TestCase):
 class RenderTest(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp()) / "proj" / "plan"
-        self.config = dict(speak.DEFAULTS)
+        self.config = dict(KOKORO)
 
     def render(self, rewrite, captioned=fake_captioned, **kwargs):
         with mock.patch.multiple(speak, rewrite_stream=rewrite, synthesize_captioned=captioned):
@@ -576,7 +621,7 @@ class RenderTest(unittest.TestCase):
             "speak.rewrite_stream = rewrite\n"
             "speak.synthesize_captioned = lambda text, config: (b'\\0' * 480000, [])\n"
             "speak.exit_on_sigterm()\n"
-            "speak.render('# Plan', dict(speak.DEFAULTS), Path(sys.argv[1]), keep_source=True)\n"
+            "speak.render('# Plan', dict(speak.DEFAULTS, **speak.KOKORO_DEFAULTS), Path(sys.argv[1]), keep_source=True)\n"
         )
         env = dict(os.environ, HERDR_PLUGIN_STATE_DIR=tempfile.mkdtemp())
         process = subprocess.Popen([sys.executable, "-c", child, str(self.base)], env=env)
@@ -675,7 +720,7 @@ class SynthesizeCaptionedTest(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
         port = self.server.server_address[1]
-        self.config = dict(speak.DEFAULTS, baseUrl=f"http://127.0.0.1:{port}/v1", voice="af_bella")
+        self.config = dict(KOKORO, baseUrl=f"http://127.0.0.1:{port}/v1", voice="af_bella")
 
     def test_asks_the_dev_endpoint_for_pcm_with_timestamps(self):
         words = [{"word": "Hi", "start_time": 0.0, "end_time": 0.2}]
@@ -851,7 +896,7 @@ class WorkerSelectionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         (self.tmp / "proj").mkdir()
-        self.config = dict(speak.DEFAULTS, spokenDir=str(self.tmp / "spoken"))
+        self.config = dict(KOKORO, spokenDir=str(self.tmp / "spoken"))
         self.rewrites = []
 
     def fake_rewrite(self, text, config, prompt, timeout):
@@ -953,7 +998,7 @@ class WorkerAnswerTest(unittest.TestCase):
         (self.tmp / "proj").mkdir()
         self.chosen = self.tmp / "chosen.md"
         self.chosen.write_text(self.CHOSEN)
-        self.config = dict(speak.DEFAULTS, spokenDir=str(self.tmp / "spoken"))
+        self.config = dict(KOKORO, spokenDir=str(self.tmp / "spoken"))
         self.rewrites = []
 
     def fake_rewrite(self, text, config, prompt, timeout):

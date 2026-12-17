@@ -41,42 +41,71 @@ ANSWER_FILE = STATE_DIR / "answer.md"  # the last answer, for the paragraph pick
 CHOSEN_FILE = STATE_DIR / "chosen.md"  # the paragraphs picked from it, for the worker
 PLAN_PROMPT = ROOT / "prompt-plan.md"
 
+# talk-back's default tone (shared/voices.ts): an instruction to Qwen3-TTS, not to Claude.
+WARM_TONE = (
+    "Very calm, soft and low-pitched but don't speak slowly. "
+    "Keep the pitch level throughout, and do not rise at the end of questions."
+)
+
 DEFAULTS = {
-    "baseUrl": "http://127.0.0.1:8880/v1",
-    "model": "kokoro",
-    "voice": "af_bella",
-    "speed": 1.0,
+    "engine": "qwen",  # or "kokoro"
+    "baseUrl": "http://127.0.0.1:8881/v1",
+    "model": "qwen3-tts",
+    "voice": "dylan",
+    "instructions": WARM_TONE,
+    "language": "English",
+    "subtalkerTopK": 20,  # talk-back's pick: steadier delivery than the server default
+    "seed": None,  # None draws one per recording, so all its blocks sound alike
+    "parakeetUrl": "http://127.0.0.1:5092",  # caption times for Qwen's speech
+    "speed": 1.0,  # Kokoro only
     "rewrite": True,
     "rewriteModel": "haiku",
     "rewriteTimeout": 60,
     "planRewriteTimeout": 300,  # plans are long, and the rewrite keeps every step
     "spokenDir": None,  # None saves spoken plans under the plugin state dir
     "autoStart": True,
-    "container": "kokoro-tts",
-    "image": None,  # None picks the GPU image to match the NVIDIA GPU
-    "startTimeout": 120,
+    "container": "qwen3-tts",
+    # The cuda13 image needs NVIDIA driver 600 or later; older drivers want a cuda12 tag.
+    "image": "ghcr.io/serveurpersocom/qwentts.cpp:cuda13-2edb35f87b709a070b2d5379f77e5c52a1daa585",
+    "startTimeout": 300,  # covers the first docker run, which downloads the image
     "player": [
         "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
         "-f", "s16le", "-ar", "24000", "-ch_layout", "mono", "-i", "-",
     ],
 }
 
+# What "engine": "kokoro" in config.json changes: the Kokoro-FastAPI server used before Qwen.
+KOKORO_DEFAULTS = {
+    "engine": "kokoro",
+    "baseUrl": "http://127.0.0.1:8880/v1",
+    "model": "kokoro",
+    "voice": "af_bella",
+    "container": "kokoro-tts",
+    "image": None,  # None picks the GPU image to match the NVIDIA GPU
+    "startTimeout": 120,
+}
+
 
 def load_config():
-    """Defaults, then the shared pi voice settings, then this plugin's config.json."""
+    """Defaults for config.json's engine, then for Kokoro the shared pi voice settings, then config.json."""
+    try:
+        own = json.loads((CONFIG_DIR / "config.json").read_text())
+    except (OSError, ValueError):
+        own = {}
+    if not isinstance(own, dict):
+        own = {}
     config = dict(DEFAULTS)
-    try:
-        pi = json.loads((Path.home() / ".pi" / "speak.json").read_text())
-        provider = pi.get("providers", {}).get("openai-compatible", {})
-        for src, dst in (("baseUrl", "baseUrl"), ("model", "model"), ("voice", "voice"), ("rate", "speed")):
-            if provider.get(src) is not None:
-                config[dst] = provider[src]
-    except (OSError, ValueError):
-        pass
-    try:
-        config.update(json.loads((CONFIG_DIR / "config.json").read_text()))
-    except (OSError, ValueError):
-        pass
+    if own.get("engine") == "kokoro":
+        config.update(KOKORO_DEFAULTS)
+        try:
+            pi = json.loads((Path.home() / ".pi" / "speak.json").read_text())
+            provider = pi.get("providers", {}).get("openai-compatible", {})
+            for src, dst in (("baseUrl", "baseUrl"), ("model", "model"), ("voice", "voice"), ("rate", "speed")):
+                if provider.get(src) is not None:
+                    config[dst] = provider[src]
+        except (OSError, ValueError):
+            pass
+    config.update(own)
     return config
 
 
