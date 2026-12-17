@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read the focused herdr pane's last agent answer, a chosen plan file, or selected text aloud via Kokoro.
+"""Read the focused herdr pane's last agent answer, a chosen plan file, or selected text aloud via a local Qwen3-TTS server (or Kokoro).
 
 `speak.py stop` stops speech in progress. `speak.py close` stops too, and
 closes every pane the plugin opened. `speak.py plan` stops speech in progress,

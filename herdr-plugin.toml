@@ -2,7 +2,7 @@ id = "speak"
 name = "Speak"
 version = "0.1.0"
 min_herdr_version = "0.9.1"
-description = "Read a plan, a selection or paragraphs of the last agent answer aloud through a local Kokoro TTS server"
+description = "Read a plan, a selection or paragraphs of the last agent answer aloud through a local Qwen3-TTS or Kokoro TTS server"
 platforms = ["linux", "macos"]
 
 [[actions]]
