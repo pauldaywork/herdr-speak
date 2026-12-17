@@ -29,7 +29,7 @@ contexts = ["pane"]
 command = ["python3", "speak.py", "shutdown"]
 
 # Press to pick a markdown plan, or paragraphs of the last answer, and hear it;
-# press again while it is preparing to cancel.
+# press again before it is all prepared, even while it plays, to cancel.
 [[actions]]
 id = "plan"
 title = "Speak: pick a plan file or last-answer paragraphs and read them aloud (again to cancel)"
@@ -37,7 +37,8 @@ contexts = ["pane"]
 command = ["python3", "speak.py", "plan"]
 
 # Select text in a pane, then press to hear it rewritten, shown beside the pane
-# with live captions and a player; press again while it is preparing to cancel.
+# with live captions and a player from its first blocks; press again before it
+# is all prepared, even while it plays, to cancel.
 [[actions]]
 id = "selection"
 title = "Speak: read the selected text aloud (again to cancel preparing)"
@@ -71,8 +72,9 @@ title = "Speak: text"
 placement = "split"
 command = ["sh", "-c", "exec nvim -R -c \"set filetype=markdown\" \"$SPEAK_PLAN\""]
 
-# Opened under the plan's pane once its audio is saved: mpv with a progress bar,
-# so the plan can be replayed, paused and scrubbed. q closes it.
+# Opened under the captions once the first blocks are ready: mpv on the speech as
+# it is prepared, or on a saved plan's audio, with a progress bar, so it can be
+# paused and scrubbed. q closes it.
 [[panes]]
 id = "plan-player"
 title = "Speak: player · space pause · ←/→ 5s · ↑/↓ 1m · q close"
@@ -80,7 +82,8 @@ placement = "split"
 command = ["sh", "-c", "exec python3 \"$HERDR_PLUGIN_ROOT/speak.py\" player"]
 
 # Opened by a worker while it prepares a plan or selection, where its panes will
-# appear: a spinner and the seconds so far. The worker closes it when it is done.
+# appear: a spinner and the seconds so far. The panes take its place once the
+# first blocks are ready.
 [[panes]]
 id = "preparing"
 title = "Speak: preparing · press the key again to cancel"
