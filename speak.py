@@ -1207,7 +1207,8 @@ def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=Fal
     LIVE_AUDIO. Every block's PCM then goes to the player through that FIFO,
     and the captions so far to the .lrc beside it. With keep_source, text
     itself is saved as <base>.txt from the start. Raises when the rewrite or
-    the TTS fails, and then saves nothing.
+    the TTS fails, and then saves nothing. A render cancelled or failed once it
+    is playing closes its panes.
     """
     speech = kokoro_speech if config["engine"] == "kokoro" else qwen_speech
     recording = Recording(base, source=text if keep_source else None)
@@ -1246,6 +1247,8 @@ def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=Fal
     finally:
         if not recording.finished:
             recording.abort()
+            if playing:
+                close_audio_panes()  # its player plays a recording that won't be saved
 
 
 def worker_plan(path):
@@ -1677,16 +1680,21 @@ def close_preparing():
     save_panes(panes)
 
 
+def close_audio_panes():
+    """Close the spinner, text, captions and player panes this plugin opened, skipping any closed by hand."""
+    panes = load_panes()
+    for role in ("preparing", "plan", "captions", "player"):
+        close_pane(panes, role)
+    save_panes(panes)
+
+
 def close_panes():
     """The speak.close action: stop any speech or preparing, and close every pane this plugin opened.
 
     Panes already closed by hand are skipped, and no other pane is touched.
     """
     stop()
-    panes = load_panes()
-    for role in ("preparing", "plan", "captions", "player"):
-        close_pane(panes, role)
-    save_panes(panes)
+    close_audio_panes()
 
 
 @contextlib.contextmanager

@@ -583,6 +583,23 @@ class WorkerPlanTest(unittest.TestCase):
         replayed = self.tmp / "played.pcm"
         speak.play_file(self.audio, dict(self.config, player=["sh", "-c", f"cat > '{replayed}'"]))
         self.assertGreater(replayed.stat().st_size, 0)
+    def test_a_rewrite_that_fails_once_playing_closes_the_panes_and_reads_the_cleaned_text(self):
+        order = []
+
+        def speech(deltas, config):
+            for n in range(2):
+                yield f"Block {n}.", b"\0" * 4800, [(0.0, f"Block {n}.")]
+            raise RuntimeError("claude exited 1")
+
+        self.run_worker(
+            kokoro_speech=speech,
+            open_player=mock.Mock(side_effect=lambda *args, **kwargs: order.append("player")),
+            close_audio_panes=mock.Mock(side_effect=lambda: order.append("closed")),
+            show_plan=mock.Mock(side_effect=lambda path: order.append("plan")),
+            play=mock.Mock(side_effect=lambda chunks, config: order.append("cleaned")),
+        )
+        self.assertEqual(order, ["plan", "player", "closed", "plan", "cleaned"])
+        self.assertFalse(self.audio.exists())
 
 
 class RenderTest(unittest.TestCase):
@@ -809,6 +826,66 @@ class RenderLiveTest(unittest.TestCase):
         self.render(3, show=False)
         self.assertFalse((self.tmp / "live.pcm").exists())
         self.assertTrue(speak.spoken_file(self.base, ".opus").exists())
+    def failing_speech(self, count):
+        def speech(deltas, config):
+            for n in range(1, count + 1):
+                yield f"Block {n}.", b"\0" * 4800, [(0.0, f"Block {n}.")]
+            raise RuntimeError("claude exited 1")
+        return speech
+
+    def test_a_render_that_fails_once_playing_closes_its_panes_and_saves_nothing(self):
+        with mock.patch.multiple(speak, kokoro_speech=self.failing_speech(2), close_audio_panes=mock.DEFAULT,
+                                 rewrite_stream=lambda text, config, prompt, timeout: iter([])) as used, \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError):
+            speak.render("# Plan", dict(KOKORO), self.base, timeout=5, keep_source=True, show=lambda: None)
+        used["close_audio_panes"].assert_called_once_with()
+        self.assertEqual(list(self.base.parent.iterdir()), [])
+
+    def test_a_render_that_fails_before_playing_leaves_the_spinner_to_preparing(self):
+        show = mock.Mock()
+        with mock.patch.multiple(speak, kokoro_speech=self.failing_speech(1), close_audio_panes=mock.DEFAULT,
+                                 rewrite_stream=lambda text, config, prompt, timeout: iter([])) as used, \
+                self.assertRaises(RuntimeError):
+            speak.render("# Plan", dict(KOKORO), self.base, timeout=5, show=show)
+        show.assert_not_called()
+        used["close_audio_panes"].assert_not_called()
+
+    def test_a_render_cancelled_once_playing_closes_its_panes_and_saves_nothing(self):
+        marks = self.tmp / "marks"
+        child = (
+            "import sys, time\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from pathlib import Path\n"
+            "import speak\n"
+            "marks = Path(sys.argv[2])\n"
+            "def speech(deltas, config):\n"
+            "    for n in range(3):\n"
+            "        yield f'Block {n}.', b'\\0' * 4800, [(0.0, f'Block {n}.')]\n"
+            "    time.sleep(60)\n"
+            "speak.kokoro_speech = speech\n"
+            "speak.rewrite_stream = lambda text, config, prompt, timeout: iter([])\n"
+            "speak.LIVE_AUDIO = marks.parent / 'live.pcm'\n"
+            "speak.close_audio_panes = lambda: marks.write_text(marks.read_text() + 'closed\\n')\n"
+            "speak.exit_on_sigterm()\n"
+            "speak.render('# Plan', dict(speak.DEFAULTS, **speak.KOKORO_DEFAULTS), Path(sys.argv[1]),\n"
+            "             keep_source=True, show=lambda: marks.write_text('shown\\n'))\n"
+        )
+        env = dict(os.environ, HERDR_PLUGIN_STATE_DIR=tempfile.mkdtemp())
+        process = subprocess.Popen([sys.executable, "-c", child, str(self.base), str(marks)], env=env,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 10
+            while not (marks.exists() and marks.read_text()):
+                self.assertLess(time.monotonic(), deadline, "the panes never opened")
+                time.sleep(0.05)
+            process.terminate()  # what pressing the key again does, through stop()
+            self.assertEqual(process.wait(timeout=10), 143)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        self.assertEqual(marks.read_text(), "shown\nclosed\n")
+        self.assertEqual(list(self.base.parent.iterdir()), [])
 
 
 class CaptionLinesTest(unittest.TestCase):
@@ -1145,6 +1222,20 @@ class WorkerSelectionTest(unittest.TestCase):
         self.assertEqual(used["notify"].call_args.args,
                          ("Speak: couldn't start the speech server", "docker start failed"))
         self.assertEqual(self.rewrites, [])
+
+    def test_a_rewrite_that_fails_once_playing_closes_the_panes_and_is_reported(self):
+        def speech(deltas, config):
+            for n in range(2):
+                yield f"Block {n}.", b"\0" * 4800, [(0.0, f"Block {n}.")]
+            raise RuntimeError("claude exited 1")
+
+        closed = mock.Mock()
+        used = self.run_worker(kokoro_speech=speech, close_audio_panes=closed)
+        used["show_selection"].assert_called_once()
+        closed.assert_called_once_with()
+        self.assertEqual(used["notify"].call_args.args, ("Speak: couldn't prepare the selection", "claude exited 1"))
+        self.assertEqual(self.saved(), [])
+
 
 class WorkerAnswerTest(unittest.TestCase):
     CHOSEN = "First kept paragraph.\n\nSecond kept paragraph."
