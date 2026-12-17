@@ -1596,5 +1596,75 @@ class ManifestTest(unittest.TestCase):
         self.assertTrue(pane["command"][-1].endswith('speak.py" paragraphs'))
 
 
+class SpeechTextTest(unittest.TestCase):
+    """Ported from talk-back's helper/speechText.spec.ts."""
+
+    def test_markdown_is_removed_and_code_skipped(self):
+        self.assertEqual(speak.strip_inline_markdown("Hi\n**one** [two](http://x)\n```js\nx()\n```\nDone."),
+                         "Hi\none two\n\nDone.")  # the skipped code leaves a paragraph break
+        self.assertEqual(speak.strip_inline_markdown("One.\n\n- two"), "One.\n\n- two")  # the break stays
+        self.assertEqual(speak.strip_inline_markdown("One.\n\n\n\nTwo.\n\n"), "One.\n\nTwo.\n\n")
+
+    def test_sentences_split_on_end_punctuation(self):
+        self.assertEqual(speak.split_sentences("Hi there. How are you? Good!  "), ["Hi there.", "How are you?", "Good!"])
+        self.assertEqual(speak.split_sentences("No end"), ["No end"])
+        self.assertEqual(speak.split_sentences("Say \"it's fine.\" Then wait (a bit.) Ok."),
+                         ["Say \"it's fine.\"", "Then wait (a bit.)", "Ok."])
+
+    def test_finished_sentences_split_off_from_the_one_still_being_written(self):
+        f = speak.finished_sentences
+        self.assertEqual(f("Hi there. How are"), ("Hi there. ", "How are"))
+        self.assertEqual(f("Hi there."), ("", "Hi there."))  # the next piece may be "5"
+        self.assertEqual(f("Hi there.\n\n"), ("", "Hi there.\n\n"))  # a paragraph, or a list?
+        self.assertEqual(f('He said "go." Then'), ('He said "go." ', "Then"))
+        self.assertEqual(f("No end"), ("", "No end"))
+        self.assertEqual(f("See:\n```\nx. y\n"), ("", "See:\n```\nx. y\n"))  # not inside code
+        self.assertEqual(f("```\nx. y\n``` Done. Next"), ("```\nx. y\n``` Done. ", "Next"))
+
+    def test_sentences_are_marked_where_a_paragraph_or_the_reply_ends(self):
+        self.assertEqual(speak.to_sentences("One. Two.\n\nThree. ", False),
+                         [("One.", False), ("Two.", True), ("Three.", False)])
+        self.assertEqual(speak.to_sentences("Four.", True), [("Four.", True)])
+
+
+class TakeBlockTest(unittest.TestCase):
+    """Ported from talk-back's helper/speaker.spec.ts."""
+
+    def test_a_later_block_stops_at_max_chars_or_once_it_has_whole_paragraphs_of_four(self):
+        long = "a" * int(speak.MAX_BLOCK_CHARS * 0.6)
+        self.assertEqual(speak.take_block([(long, False), (long, False), ("b", False)], False), 1)
+        self.assertEqual(speak.take_block([("a", False), ("b", True), ("c", False), ("d", True), ("e", False)], False), 4)
+
+    def test_the_first_block_is_two_sentences(self):
+        self.assertEqual(speak.take_block([("a", False), ("b", True), ("c", False)], True), 2)
+        self.assertEqual(speak.take_block([("a", True)], True), 1)
+
+
+class BlocksTest(unittest.TestCase):
+    TEXT = "Hello. How are **you**? Fine. A.\n\nB. C. D.\n\nE. F."
+
+    def texts(self, deltas):
+        return [speak.block_text(block) for block in speak.blocks(deltas)]
+
+    def test_two_sentences_then_whole_paragraphs_of_at_least_four(self):
+        self.assertEqual(self.texts([self.TEXT]), ["Hello. How are you?", "Fine. A. B. C. D.", "E. F."])
+
+    def test_each_block_knows_whether_it_ends_a_paragraph(self):
+        self.assertEqual([block[-1][1] for block in speak.blocks([self.TEXT])], [False, True, True])
+
+    def test_the_blocks_dont_depend_on_how_the_text_streams(self):
+        self.assertEqual(self.texts(list(self.TEXT)), self.texts([self.TEXT]))
+
+    def test_a_block_comes_out_before_the_stream_ends(self):
+        def deltas():
+            yield "One. Two. Three. Four"  # "Three." is finished once "Four" starts
+            raise RuntimeError("still streaming")
+
+        self.assertEqual(speak.block_text(next(speak.blocks(deltas()))), "One. Two.")
+
+    def test_nothing_makes_no_blocks(self):
+        self.assertEqual(self.texts(["", "  "]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -477,6 +477,107 @@ def synthesize_captioned(text, config):
             raise RuntimeError(f"Kokoro's captioned speech reply had no audio ({error!r})") from error
 
 
+# --- Grouping text into Qwen blocks (ported from talk-back) ---------------------
+
+
+# talk-back's stripMarkdown (helper/speechText.ts), itself adapted from strip_markdown above.
+# Headings and lists are left to the rewrite prompt: stripping them here lost paragraph breaks.
+def strip_inline_markdown(text):
+    text = re.sub(r"```.*?(```|$)", " ", text, flags=re.S)
+    text = re.sub(r"^\s*\|.*\|\s*$", " ", text, flags=re.M)
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"[*_`~]+", "", text)
+    text = "\n".join(line.strip() for line in text.split("\n"))
+    return re.sub(r"^\n+", "", re.sub(r"\n{3,}", "\n\n", text))  # a blank line still ends a paragraph
+
+
+# A sentence ends at . ! or ?, and any closing quote or bracket after it.
+SPOKEN_END = re.compile(r"[.!?][\"'”’)\]]*\s+")
+# ...and is finished once the next one starts.
+FINISHED_END = re.compile(r"[.!?][\"'”’)\]]*\s+(?=\S)")
+
+
+def split_sentences(text):
+    pieces, start = [], 0
+    for match in SPOKEN_END.finditer(text):
+        pieces.append(text[start:match.end()])
+        start = match.end()
+    pieces.append(text[start:])
+    return [piece.strip() for piece in pieces if piece.strip()]
+
+
+def finished_sentences(text):
+    """(finished sentences, the one still being written), cutting only outside a code block.
+
+    The space after a finished sentence, and whether it is a blank line, comes with it.
+    """
+    cut = 0
+    for match in FINISHED_END.finditer(text):
+        if text[:match.start()].count("```") % 2 == 0:
+            cut = match.end()
+    return text[:cut], text[cut:]
+
+
+def to_sentences(text, ends_reply):
+    """(sentence, ends_paragraph) for finished text: true when a blank line follows it, or the reply ends there."""
+    paras = re.split(r"\n\s*\n", strip_inline_markdown(text))
+    found = []
+    for i, para in enumerate(paras):
+        sentences = split_sentences(para)
+        for j, sentence in enumerate(sentences):
+            found.append((sentence, j == len(sentences) - 1 and (i < len(paras) - 1 or ends_reply)))
+    return found
+
+
+# A short first block starts speech sooner, and one sentence alone comes out livelier than the rest.
+FIRST_BLOCK_SENTENCES = 2
+# A later block takes whole paragraphs until it has at least this many sentences, up to MAX_BLOCK_CHARS.
+BLOCK_SENTENCES = 4
+MAX_BLOCK_CHARS = 1000
+
+
+def take_block(sentences, first):
+    """How many of sentences, from the front, make the next block: Qwen drifts less within a block."""
+    if first:
+        return min(FIRST_BLOCK_SENTENCES, len(sentences))
+    n = chars = 0
+    while n < len(sentences):
+        chars += len(sentences[n][0]) + 1
+        if n > 0 and chars > MAX_BLOCK_CHARS:
+            break
+        n += 1
+        if sentences[n - 1][1] and n >= BLOCK_SENTENCES:
+            break
+    return n
+
+
+def blocks(deltas):
+    """The streamed rewrite as blocks of (sentence, ends_paragraph), as talk-back groups a reply.
+
+    A block comes out once a sentence after it has arrived, so more text can't
+    change it, and the blocks are the same however the text streams.
+    """
+    buffer, pending, first = "", [], True
+    for delta in deltas:
+        finished, buffer = finished_sentences(buffer + delta)
+        pending += to_sentences(finished, False)
+        while pending and (n := take_block(pending, first)) < len(pending):
+            yield pending[:n]
+            del pending[:n]
+            first = False
+    pending += to_sentences(buffer, True)
+    while pending:
+        n = take_block(pending, first)
+        yield pending[:n]
+        del pending[:n]
+        first = False
+
+
+def block_text(block):
+    return " ".join(sentence for sentence, _ in block)
+
+
 AUDIO_FORMAT = ["-f", "s16le", "-ar", "24000", "-ch_layout", "mono"]
 BYTES_PER_SECOND = 48000  # AUDIO_FORMAT: 24000 samples a second, 2 bytes each
 # A sentence ends where the next one starts with a capital, so "e.g. about" stays whole.
