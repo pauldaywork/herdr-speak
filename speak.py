@@ -556,10 +556,11 @@ def blocks(deltas):
     """The streamed rewrite as blocks of (sentence, ends_paragraph), as talk-back groups a reply.
 
     A block comes out once a sentence after it has arrived, so more text can't
-    change it, and the blocks are the same however the text streams.
+    change it. Blocks match across streaming except where markdown spans a sentence end.
     """
     buffer, pending, first = "", [], True
     for delta in deltas:
+        # shortcut: markdown spanning a sentence end (a link like [a. b](url)) is stripped per finished piece, so it can survive when the text streams in small pieces; strip each delta first if rewrites start containing links.
         finished, buffer = finished_sentences(buffer + delta)
         pending += to_sentences(finished, False)
         while pending and (n := take_block(pending, first)) < len(pending):
