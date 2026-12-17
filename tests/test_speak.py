@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -1786,6 +1787,76 @@ class SynthesizeTest(unittest.TestCase):
     def test_a_configured_seed_is_every_recordings_seed(self):
         self.assertEqual(speak.new_seed(dict(speak.DEFAULTS, seed=7)), 7)
         self.assertIsInstance(speak.new_seed(speak.DEFAULTS), int)
+
+
+
+class ParakeetTest(unittest.TestCase):
+    PCM = LOUD * 50  # 1 s
+
+    def test_pcm_is_wrapped_as_24_khz_mono_16_bit_wav(self):
+        with wave.open(io.BytesIO(speak.wav_bytes(self.PCM))) as wav:
+            self.assertEqual((wav.getframerate(), wav.getnchannels(), wav.getsampwidth()), (24000, 1, 2))
+            self.assertEqual(wav.readframes(wav.getnframes()), self.PCM)
+
+    def test_the_blocks_wav_is_sent_for_verbose_json_and_segment_starts_come_back(self):
+        reply = {"text": "One. Two.", "segments": [{"start": 0, "text": "One."}, {"start": 0.62, "text": "Two."}]}
+        url, requests = fake_server(self, json.dumps(reply).encode())
+        self.assertEqual(speak.segment_starts(self.PCM, dict(speak.DEFAULTS, parakeetUrl=url)), [0.0, 0.62])
+        [(path, headers, body)] = requests
+        self.assertEqual(path, "/v1/audio/transcriptions")
+        self.assertTrue(headers["Content-Type"].startswith("multipart/form-data; boundary="))
+        self.assertIn(b'name="response_format"\r\n\r\nverbose_json\r\n', body)
+        self.assertIn(speak.wav_bytes(self.PCM), body)
+
+    def test_parakeet_down_or_a_reply_without_segments_gives_none(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(speak.segment_starts(self.PCM, dict(speak.DEFAULTS, parakeetUrl="http://127.0.0.1:9")))
+            url, _ = fake_server(self, b'{"text": "One."}')
+            self.assertIsNone(speak.segment_starts(self.PCM, dict(speak.DEFAULTS, parakeetUrl=url)))
+
+    def test_one_segment_a_sentence_times_each_sentence(self):
+        self.assertEqual(speak.segment_captions(["One.", "Two\nthree."], [0.0, 0.62]),
+                         [(0.0, "One."), (0.62, "Two three.")])
+
+    def test_a_segment_count_that_doesnt_match_makes_one_line(self):
+        self.assertEqual(speak.segment_captions(["One.", "Two."], [0.0]), [(0.0, "One. Two.")])
+        self.assertEqual(speak.segment_captions(["One.", "Two."], None), [(0.0, "One. Two.")])
+
+
+class RenderQwenTest(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp()) / "proj" / "plan"
+        self.calls = []  # (text, seed) sent to Qwen
+
+    def render(self, rewrite, starts):
+        def synthesize(text, config, seed=None):
+            self.calls.append((text, seed))
+            yield b"\0" * 4800  # 0.1 s
+
+        with mock.patch.multiple(speak, synthesize=synthesize, segment_starts=lambda pcm, config: starts,
+                                 rewrite_stream=lambda text, config, prompt, timeout: iter([rewrite])):
+            speak.render("# Plan", dict(speak.DEFAULTS), self.base, timeout=5)
+        return speak.spoken_file(self.base, ".lrc").read_text()
+
+    def test_blocks_share_one_seed_and_take_their_caption_times_from_parakeet(self):
+        lrc = self.render("One. Two.\n\nThree. Four. Five. Six.", [0.0, 0.05])
+        self.assertEqual([text for text, _ in self.calls], ["One. Two.", "Three. Four. Five. Six."])
+        self.assertEqual(len({seed for _, seed in self.calls}), 1)
+        # Block two starts after block one's 0.1 s and the 1 s paragraph pause.
+        # Parakeet's two segments don't match its four sentences, so it is one line.
+        self.assertEqual(lrc, "[00:00.00]One.\n[00:00.05]Two.\n[00:01.10]Three. Four. Five. Six.\n")
+
+    def test_mid_paragraph_the_pause_is_shorter(self):
+        self.assertEqual(self.render("One. Two. Three.", None), "[00:00.00]One. Two.\n[00:00.40]Three.\n")
+
+    def test_without_parakeet_each_block_is_one_line(self):
+        self.assertEqual(self.render("One. Two.\n\nThree. Four. Five. Six.", None),
+                         "[00:00.00]One. Two.\n[00:01.10]Three. Four. Five. Six.\n")
+
+    def test_the_text_and_audio_are_saved(self):
+        self.render("One. Two.\n\nThree.", None)
+        self.assertEqual(speak.spoken_file(self.base, ".md").read_text(), "One. Two.\n\nThree.\n")
+        self.assertGreater(speak.spoken_file(self.base, ".opus").stat().st_size, 0)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ detached worker so the herdr action returns at once.
 import base64
 import contextlib
 import glob
+import io
 import itertools
 import json
 import math
@@ -31,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -697,6 +699,51 @@ def caption_lines(start, text, words):
     return [(start, pieces[0])] + [(start + max(0.0, t), piece) for t, piece in zip(starts, pieces[1:])]
 
 
+def wav_bytes(pcm):
+    """24 kHz mono s16le PCM as a WAV file."""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(pcm)
+    return out.getvalue()
+
+
+def segment_starts(pcm, config):
+    """Seconds into pcm where Parakeet hears each segment start, or None when it can't tell.
+
+    Qwen3-TTS gives no word timings, so its speech is transcribed again for them.
+    """
+    boundary = "speak-" + os.urandom(8).hex()
+    body = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="block.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n"
+    ).encode() + wav_bytes(pcm) + f"\r\n--{boundary}--\r\n".encode()
+    request = urllib.request.Request(
+        config["parakeetUrl"].rstrip("/") + "/v1/audio/transcriptions",
+        data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return [float(segment["start"]) for segment in json.load(response)["segments"]]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"no caption times from Parakeet: {error!r}", file=sys.stderr)
+        return None
+
+
+def segment_captions(sentences, starts):
+    """(seconds, sentence) captions for a block: Parakeet's segment starts when there is one a sentence.
+
+    Otherwise, or without starts, the block is one line at its start.
+    """
+    lines = [" ".join(sentence.split()) for sentence in sentences]
+    if starts is None or len(starts) != len(lines):
+        return [(0.0, " ".join(lines))]
+    return [(0.0, lines[0])] + [(max(0.0, start), line) for start, line in zip(starts[1:], lines[1:])]
+
+
 def lrc_stamp(seconds):
     """An .lrc time tag, [mm:ss.cc]."""
     centis = round(seconds * 100)
@@ -747,10 +794,11 @@ class Recording:
             stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
 
-    def add_text(self, text, words=()):
-        """Note the chunk whose audio is written next; words are Kokoro's timings within it."""
+    def add_text(self, text, captions):
+        """Note the chunk whose audio is written next; captions are (seconds into its audio, line)."""
         self.parts.append(text)
-        self.captions += caption_lines(self.written / BYTES_PER_SECOND, text, list(words))
+        start = self.written / BYTES_PER_SECOND
+        self.captions += [(start + seconds, line) for seconds, line in captions]
 
     def write(self, audio):
         """Feed the encoder; if it has died, note it once and keep playback going."""
@@ -919,24 +967,53 @@ def say_cleaned(text, config):
         notify("Speak: TTS failed", f"{config['baseUrl']}: {error}")
 
 
+# Silence before each block after the first. Qwen3-TTS adds about 0.2 s of its own at a
+# clip's edges, so these make about 1.2 s after a paragraph, 0.5 s mid-paragraph.
+PARAGRAPH_PAUSE_MS = 1000
+SENTENCE_PAUSE_MS = 300
+
+
+def kokoro_speech(deltas, config):
+    """(text, PCM, captions) for each sentence chunk of the streamed rewrite, from Kokoro."""
+    for chunk in sentences(deltas):
+        try:
+            audio, words = synthesize_captioned(chunk, config)
+        except urllib.error.HTTPError as error:
+            if error.code not in (404, 405):
+                raise
+            # No captioned endpoint on this server: one caption line per chunk.
+            audio, words = b"".join(synthesize(chunk, config)), ()
+        yield chunk, audio, caption_lines(0.0, chunk, list(words))
+
+
+def qwen_speech(deltas, config):
+    """(text, PCM, captions) for each block of the streamed rewrite, from Qwen with one seed.
+
+    Each block's PCM starts with the pause after the block before it, and its
+    captions take their times from Parakeet.
+    """
+    seed, pause = new_seed(config), 0
+    for block in blocks(deltas):
+        text = block_text(block)
+        pcm = b"".join(synthesize(text, config, seed))
+        captions = segment_captions([sentence for sentence, _ in block], segment_starts(pcm, config))
+        silence = bytes(pause * BYTES_PER_SECOND // 1000)
+        yield text, silence + pcm, [(pause / 1000 + seconds, line) for seconds, line in captions]
+        pause = PARAGRAPH_PAUSE_MS if block[-1][1] else SENTENCE_PAUSE_MS
+
+
 def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=False):
     """Rewrite text for listening and save the speech as <base>.md, .lrc and .opus, unplayed.
 
     With keep_source, text itself is saved as <base>.txt. Raises when the
-    rewrite or Kokoro fails, and then saves nothing.
+    rewrite or the TTS fails, and then saves nothing.
     """
+    speech = kokoro_speech if config["engine"] == "kokoro" else qwen_speech
     recording = Recording(base, source=text if keep_source else None)
     recording.start()
     try:
-        for sentence in sentences(rewrite_stream(text, config, prompt, timeout)):
-            try:
-                audio, words = synthesize_captioned(sentence, config)
-            except urllib.error.HTTPError as error:
-                if error.code not in (404, 405):
-                    raise
-                # No captioned endpoint on this server: one caption line per chunk.
-                audio, words = b"".join(synthesize(sentence, config)), ()
-            recording.add_text(sentence, words)
+        for chunk, audio, captions in speech(rewrite_stream(text, config, prompt, timeout), config):
+            recording.add_text(chunk, captions)
             recording.write(audio)
         if not recording.parts:
             raise RuntimeError("the rewrite was empty")
