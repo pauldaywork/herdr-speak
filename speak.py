@@ -20,6 +20,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import signal
@@ -430,23 +431,41 @@ def sentences(deltas, first=20, rest=120):
         yield buffer.strip()
 
 
-def synthesize(text, config):
-    """Yield raw 24 kHz mono s16le PCM for text from the Kokoro server."""
-    body = json.dumps({
-        "model": config["model"],
-        "voice": config["voice"],
-        "input": text,
-        "speed": config["speed"],
-        "response_format": "pcm",
-        "stream": True,
-    }).encode()
+def new_seed(config):
+    """One recording's seed: config's, else a random one. Qwen's blocks with one seed sound alike."""
+    return config["seed"] if config.get("seed") is not None else random.randrange(2 ** 31)
+
+
+def synthesize(text, config, seed=None):
+    """Yield raw 24 kHz mono s16le PCM for text from the TTS server.
+
+    Qwen's audio passes through the sigh gate, and seed makes its sampling
+    repeatable. Kokoro takes no seed.
+    """
+    if config["engine"] == "kokoro":
+        body = {
+            "model": config["model"], "voice": config["voice"], "input": text, "speed": config["speed"],
+            "response_format": "pcm", "stream": True,
+        }
+        gate = None
+    else:
+        body = {
+            "model": config["model"], "voice": config["voice"], "instructions": config["instructions"],
+            "language": config["language"], "input": text, "response_format": "pcm", "stream": True,
+            "subtalker_top_k": config["subtalkerTopK"],
+        }
+        if seed is not None:
+            body["seed"] = seed
+        gate = SighGate()
     request = urllib.request.Request(
         config["baseUrl"].rstrip("/") + "/audio/speech",
-        data=body, headers={"Content-Type": "application/json"},
+        data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=60) as response:
         while chunk := response.read(16384):
-            yield chunk
+            yield from gate.push(chunk) if gate else (chunk,)
+    if gate:
+        yield from (audio for audio in gate.end() if audio)
 
 
 def synthesize_captioned(text, config):
@@ -857,6 +876,7 @@ def play(chunks, config):
             pending.put(("error", error))
         pending.put(("done", None))
 
+    seed = new_seed(config)
     threading.Thread(target=produce, daemon=True).start()
     player = subprocess.Popen(config["player"], stdin=subprocess.PIPE)
     spoke = False
@@ -870,7 +890,7 @@ def play(chunks, config):
                     raise item
                 print(f"stopped partway: {item!r}", file=sys.stderr)
                 break
-            for audio in synthesize(item, config):
+            for audio in synthesize(item, config, seed):
                 player.stdin.write(audio)
             spoke = True
         player.stdin.close()
@@ -887,9 +907,14 @@ def play(chunks, config):
 
 
 def say_cleaned(text, config):
-    """Read text aloud with its markdown and code removed, unsaved: the fallback when a plan's rewrite fails."""
+    """Read text aloud with its markdown and code removed, unsaved: the fallback when a plan's rewrite fails.
+
+    Qwen reads it in blocks, as it does a rewrite.
+    """
+    cleaned = strip_markdown(text)
+    chunks = [cleaned] if config["engine"] == "kokoro" else [block_text(block) for block in blocks([cleaned])]
     try:
-        play([strip_markdown(text)], config)
+        play(chunks, config)
     except Exception as error:  # noqa: BLE001
         notify("Speak: TTS failed", f"{config['baseUrl']}: {error}")
 

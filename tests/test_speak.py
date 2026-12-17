@@ -46,6 +46,29 @@ def fake_command(folder, name, body):
     return path
 
 
+def fake_server(test, reply):
+    """Answer every POST on a local port with reply; return its base URL and the requests, as (path, headers, body)."""
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, dict(self.headers), body))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)  # cleanups run last-added first
+    return f"http://127.0.0.1:{server.server_address[1]}", requests
+
+
 class RewriteStreamTest(unittest.TestCase):
     def rewrite(self, **kwargs):
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,7 +88,7 @@ class RewriteStreamTest(unittest.TestCase):
         self.assertEqual(speak.DEFAULTS["planRewriteTimeout"], 300)
 
 
-def fake_synthesize(text, config):
+def fake_synthesize(text, config, seed=None):
     yield b"\0" * 4800  # 0.1 s of silence
 
 
@@ -148,6 +171,33 @@ class PlayTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as note:
             self.assertTrue(self.play(chunks()))
         self.assertIn("stopped partway", note.getvalue())
+
+    def spoken(self, chunks, config):
+        calls = []
+
+        def record(text, config, seed=None):
+            calls.append((text, seed))
+            yield b"\0" * 4800
+
+        with mock.patch.object(speak, "synthesize", record):
+            speak.play(chunks, config)
+        return calls
+
+    def test_every_chunk_shares_one_seed(self):
+        [(_, first), (_, second)] = self.spoken(["One.", "Two."], self.config)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, second)
+
+    def test_qwen_reads_the_cleaned_fallback_in_blocks(self):
+        calls = []
+
+        def record(text, config, seed=None):
+            calls.append(text)
+            yield b"\0" * 4800
+
+        with mock.patch.object(speak, "synthesize", record):
+            speak.say_cleaned("One. Two. Three.", self.config)
+        self.assertEqual(calls, ["One. Two.", "Three."])
 
 
 FAKE_HERDR_SNAPSHOT = """#!/bin/sh
@@ -497,7 +547,7 @@ class WorkerPlanTest(unittest.TestCase):
             raise RuntimeError("claude exited 1")
             yield
 
-        def record(text, config):
+        def record(text, config, seed=None):
             spoken.append(text)
             yield b"\0" * 4800
 
@@ -1701,6 +1751,41 @@ class SighGateTest(unittest.TestCase):
     def test_an_s_in_a_word_and_a_quiet_breath_are_kept(self):
         self.assertEqual(self.gate([LOUD, *[HISS] * 14, LOUD]), "L" + "h" * 14 + "L")
         self.assertEqual(self.gate([LOUD, pcm_frame(0), *[SOFT] * 20, LOUD]), "L." + "s" * 20 + "L")
+
+
+class SynthesizeTest(unittest.TestCase):
+    def synthesize(self, reply, config, **kwargs):
+        url, self.requests = fake_server(self, reply)
+        return b"".join(speak.synthesize("Hi.", dict(config, baseUrl=f"{url}/v1"), **kwargs))
+
+    def body(self):
+        [(path, headers, body)] = self.requests
+        self.assertEqual(path, "/v1/audio/speech")
+        return json.loads(body)
+
+    def test_qwen_gets_talk_backs_request_with_the_seed(self):
+        self.synthesize(LOUD, speak.DEFAULTS, seed=7)
+        self.assertEqual(self.body(), {
+            "model": "qwen3-tts", "voice": "dylan", "instructions": speak.WARM_TONE, "language": "English",
+            "input": "Hi.", "response_format": "pcm", "stream": True, "subtalker_top_k": 20, "seed": 7,
+        })
+
+    def test_without_a_seed_none_is_sent(self):
+        self.synthesize(LOUD, speak.DEFAULTS)
+        self.assertNotIn("seed", self.body())
+
+    def test_qwens_audio_passes_through_the_sigh_gate(self):
+        self.assertEqual(self.synthesize(LOUD + HISS * 20 + LOUD, speak.DEFAULTS), LOUD + bytes(960 * 20) + LOUD)
+
+    def test_kokoro_gets_its_own_request_and_its_audio_as_it_is(self):
+        audio = LOUD + HISS * 20
+        self.assertEqual(self.synthesize(audio, KOKORO, seed=7), audio)
+        self.assertEqual(self.body(), {"model": "kokoro", "voice": "af_bella", "input": "Hi.", "speed": 1.0,
+                                       "response_format": "pcm", "stream": True})
+
+    def test_a_configured_seed_is_every_recordings_seed(self):
+        self.assertEqual(speak.new_seed(dict(speak.DEFAULTS, seed=7)), 7)
+        self.assertIsInstance(speak.new_seed(speak.DEFAULTS), int)
 
 
 if __name__ == "__main__":
