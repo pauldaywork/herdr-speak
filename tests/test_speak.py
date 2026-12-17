@@ -5,6 +5,7 @@ import http.server
 import io
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -1653,6 +1654,61 @@ class FeedTest(unittest.TestCase):
 
 
 
+class ViewCommandTest(unittest.TestCase):
+    def test_a_plan_alone_opens_read_only_as_markdown_as_before(self):
+        self.assertEqual(speak.view_command("/w/plan.md", None),
+                         ["nvim", "-R", "-c", "set filetype=markdown", "/w/plan.md"])
+
+    def test_a_spoken_rewrite_opens_as_a_second_tab_labelled_and_switched_by_tab(self):
+        command = speak.view_command("/s/sel.txt", "/s/sel.md")
+        self.assertEqual(command[:4], ["nvim", "-R", "-c", "set filetype=markdown"])
+        self.assertEqual(command[-3:], ["-p", "/s/sel.txt", "/s/sel.md"])
+        self.assertIn("set showtabline=2", command)
+        self.assertIn("nnoremap <Tab> gt", command)
+        [tabline] = [arg for arg in command if arg.startswith("let &tabline")]
+        self.assertIn("Original", tabline)
+        self.assertIn("Spoken", tabline)
+
+    @unittest.skipUnless(shutil.which("nvim"), "nvim not installed")
+    def test_nvim_opens_both_read_only_as_markdown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "sel.txt").write_text("# Picked\n")
+            (folder / "sel.md").write_text("Spoken.\n")
+            out = folder / "out"
+            command = speak.view_command(str(folder / "sel.txt"), str(folder / "sel.md"))
+            probe = (f"redir! > {out} | echo tabpagenr('$') &ft &readonly maparg('<Tab>', 'n')"
+                     " | tabnext | echo tabpagenr() &ft &readonly | redir END")
+            subprocess.run([command[0], "--headless", *command[1:-3], "-c", probe, "-c", "qa!", *command[-3:]],
+                           capture_output=True, timeout=10, check=False)
+            self.assertEqual(out.read_text().split(), ["2", "markdown", "1", "gt", "2", "markdown", "1"])
+
+    def test_the_pane_becomes_nvim_with_both_files(self):
+        with mock.patch.dict(os.environ, {"SPEAK_PLAN": "/s/sel.txt", "SPEAK_SPOKEN": "/s/sel.md"}), \
+                mock.patch.object(speak.os, "execvp") as execvp:
+            speak.run_view()
+        execvp.assert_called_once_with("nvim", speak.view_command("/s/sel.txt", "/s/sel.md"))
+
+    def test_without_a_spoken_file_the_pane_opens_the_plan_alone(self):
+        with mock.patch.dict(os.environ, {"SPEAK_PLAN": "/w/plan.md"}), \
+                mock.patch.object(speak.os, "execvp") as execvp:
+            os.environ.pop("SPEAK_SPOKEN", None)
+            speak.run_view()
+        execvp.assert_called_once_with("nvim", speak.view_command("/w/plan.md", None))
+
+    def test_a_missing_nvim_is_reported(self):
+        with mock.patch.dict(os.environ, {"SPEAK_PLAN": "/w/plan.md"}), \
+                mock.patch.object(speak.os, "execvp", side_effect=FileNotFoundError("nvim")), \
+                mock.patch.object(speak, "notify") as notify:
+            speak.run_view()
+        self.assertEqual(notify.call_args.args[0], "Speak: nvim not found")
+
+    def test_the_cli_runs_it(self):
+        with mock.patch.object(speak, "run_view") as run:
+            self.assertEqual(speak.main(["speak.py", "view"]), 0)
+        run.assert_called_once_with()
+
+
 class PreparingLineTest(unittest.TestCase):
     def test_shows_the_spinner_frame_what_is_preparing_and_the_seconds(self):
         self.assertEqual(speak.preparing_line("the selection", 7, "⠹"), " ⠹ Preparing the selection… 7s")
@@ -1971,11 +2027,12 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(action["command"], ["python3", "speak.py", "selection"])
         self.assertEqual(sorted(action["contexts"]), ["pane", "selection"])
 
-    def test_the_text_pane_is_nvim_highlighting_markdown(self):
+    def test_the_text_pane_runs_speak_view_and_names_tab(self):
         # Plans and a selection's original text (a .txt of an agent's markdown) share it.
         self.assertNotIn("text-view", [p["id"] for p in self.manifest["panes"]])
         [pane] = [p for p in self.manifest["panes"] if p["id"] == "plan-view"]
-        self.assertEqual(pane["command"], ["sh", "-c", 'exec nvim -R -c "set filetype=markdown" "$SPEAK_PLAN"'])
+        self.assertTrue(pane["command"][-1].endswith('speak.py" view'))
+        self.assertIn("tab", pane["title"])
 
     def test_the_actions_are_stop_close_plan_selection_and_shutdown(self):
         # speak.last and speak.last-verbatim are gone: Last answer in speak.plan replaces them.

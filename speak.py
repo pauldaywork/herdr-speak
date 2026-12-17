@@ -1653,6 +1653,39 @@ def run_player():
         notify("Speak: mpv not found", "Install mpv to replay and scrub saved plans.")
 
 
+# Highlights the label of the tab being shown.
+VIEW_TABLINE = (
+    "%!tabpagenr() == 1"
+    " ? '%#TabLineSel# Original %#TabLine# Spoken %#TabLineFill#'"
+    " : '%#TabLine# Original %#TabLineSel# Spoken %#TabLineFill#'"
+)
+
+
+def view_command(plan, spoken):
+    """nvim showing plan read-only as markdown, with spoken as a second tab when given.
+
+    A selection's plan is a .txt, so filetype is set; the spoken .md is detected as markdown.
+    """
+    command = ["nvim", "-R", "-c", "set filetype=markdown"]
+    if not spoken:
+        return command + [plan]
+    return command + [
+        "-c", "set showtabline=2",
+        "-c", f'let &tabline = "{VIEW_TABLINE}"',
+        "-c", "nnoremap <Tab> gt",
+        "-p", plan, spoken,
+    ]
+
+
+def run_view():
+    """Run in the text pane: become nvim on the text the pane was opened with."""
+    command = view_command(os.environ["SPEAK_PLAN"], os.environ.get("SPEAK_SPOKEN"))
+    try:
+        os.execvp(command[0], command)
+    except OSError:
+        notify("Speak: nvim not found", "Install nvim to show the plan or selected text.")
+
+
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
@@ -2034,13 +2067,15 @@ def main(argv):
         run_paragraphs()
     elif command == "player":
         run_player()
+    elif command == "view":
+        run_view()
     elif command == "preparing":
         run_preparing()
     elif command == "captions":
         run_captions()
     else:
         print(f"usage: {argv[0]} stop | close | shutdown | stop-servers | plan | selection | pick | paragraphs"
-              " | player | captions | preparing", file=sys.stderr)
+              " | player | view | captions | preparing", file=sys.stderr)
         return 2
     return 0
 
