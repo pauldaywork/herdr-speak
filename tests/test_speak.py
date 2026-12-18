@@ -501,7 +501,7 @@ class WorkerPlanTest(unittest.TestCase):
         used = self.run_worker(
             show_preparing=mock.Mock(side_effect=lambda label: order.append(("spinner", label))),
             close_preparing=mock.Mock(side_effect=lambda: order.append(("close",))),
-            show_plan=mock.Mock(side_effect=lambda path: order.append(("plan",))),
+            show_plan=mock.Mock(side_effect=lambda path, spoken=None: order.append(("plan",))),
         )
         # show_plan closes the spinner pane itself; preparing() closes it again, a no-op, on the way out.
         self.assertEqual(order, [("spinner", "the plan"), ("plan",), ("close",)])
@@ -524,7 +524,8 @@ class WorkerPlanTest(unittest.TestCase):
         player.assert_called_once()
         self.assertTrue(self.audio.exists())
         used["play"].assert_not_called()
-        used["show_plan"].assert_called_once_with(str(self.source.resolve()))
+        used["show_plan"].assert_called_once_with(
+            str(self.source.resolve()), str(speak.LIVE_AUDIO.with_suffix(".md")))
         self.assertEqual(self.titles(used["notify"]), ["Speak: preparing the plan"])
 
     def test_the_player_starts_playing(self):
@@ -596,7 +597,7 @@ class WorkerPlanTest(unittest.TestCase):
             kokoro_speech=speech,
             open_player=mock.Mock(side_effect=lambda *args, **kwargs: order.append("player")),
             close_audio_panes=mock.Mock(side_effect=lambda: order.append("closed")),
-            show_plan=mock.Mock(side_effect=lambda path: order.append("plan")),
+            show_plan=mock.Mock(side_effect=lambda path, spoken=None: order.append("plan")),
             play=mock.Mock(side_effect=lambda chunks, config: order.append("cleaned")),
         )
         self.assertEqual(order, ["plan", "player", "closed", "plan", "cleaned"])
@@ -1364,6 +1365,38 @@ class PanesTest(unittest.TestCase):
             " --no-focus --target-pane w1",
         ])
 
+    def test_a_rewritten_plan_opens_its_spoken_text_as_a_second_tab(self):
+        spoken = self.tmp / "plan.md"
+        spoken.write_text("Spoken.\n")
+        speak.show_plan("/work/proj/docs/plan.md", str(spoken))
+        self.assertEqual(self.calls("plugin"), [
+            "plugin pane open --plugin speak --entrypoint plan-view --placement split"
+            " --direction right --cwd /work/proj/docs --env SPEAK_PLAN=/work/proj/docs/plan.md"
+            f" --env SPEAK_SPOKEN={spoken} --no-focus --target-pane w1",
+        ])
+
+    def test_a_spoken_file_that_is_missing_is_left_out(self):
+        speak.show_plan("/work/plan.md", str(self.tmp / "gone.md"))
+        self.assertNotIn("SPEAK_SPOKEN", self.calls("plugin")[0])
+
+    def test_the_same_plan_and_spoken_text_reuse_the_open_pane(self):
+        spoken = self.tmp / "plan.md"
+        spoken.write_text("Spoken.\n")
+        speak.show_plan("/work/plan.md", str(spoken))
+        speak.show_plan("/work/plan.md", str(spoken))
+        self.assertEqual(len(self.calls("plugin")), 1)
+
+    def test_other_spoken_text_reopens_the_pane(self):
+        spoken, live = self.tmp / "plan.md", self.tmp / "live.md"
+        spoken.write_text("Saved.\n")
+        live.write_text("Live.\n")
+        speak.show_plan("/work/plan.md")
+        speak.show_plan("/work/plan.md", str(spoken))
+        speak.show_plan("/work/plan.md", str(live))
+        self.assertEqual(len(self.calls("plugin")), 3)
+        self.assertEqual(self.calls("pane close"), ["pane close p1", "pane close p2"])
+        self.assertIn(f"SPEAK_SPOKEN={live}", self.calls("plugin")[2])
+
     def test_the_same_plan_reuses_its_open_pane(self):
         speak.show_plan("/work/plan.md")
         speak.show_plan("/work/plan.md")
@@ -1420,7 +1453,7 @@ class PanesTest(unittest.TestCase):
         ])
         entry = {"plan": "/work/docs/plan.md"}
         self.assertEqual(json.loads(speak.PANES_FILE.read_text()), {
-            "plan": dict(entry, pane="p1"), "captions": dict(entry, pane="p2"), "player": dict(entry, pane="p3"),
+            "plan": dict(entry, pane="p1", spoken=None), "captions": dict(entry, pane="p2"), "player": dict(entry, pane="p3"),
         })
 
     def test_replaying_a_plan_replaces_its_captions_and_player(self):
@@ -1514,7 +1547,8 @@ class PanesTest(unittest.TestCase):
         folder = base.parent
         self.assertEqual(self.calls("plugin"), [
             "plugin pane open --plugin speak --entrypoint plan-view --placement split --direction right"
-            f" --cwd {folder} --env SPEAK_PLAN={folder}/selection-1.txt --no-focus --target-pane w2",
+            f" --cwd {folder} --env SPEAK_PLAN={folder}/selection-1.txt"
+            f" --env SPEAK_SPOKEN={self.tmp}/live.md --no-focus --target-pane w2",
             "plugin pane open --plugin speak --entrypoint captions --placement split --direction down"
             f" --cwd {folder} --env SPEAK_LYRICS={self.tmp}/live.lrc --env SPEAK_SOCKET=/s/mpv.sock --no-focus --target-pane p1",
             "plugin pane open --plugin speak --entrypoint plan-player --placement split --direction down"
@@ -1890,7 +1924,8 @@ class PickTest(unittest.TestCase):
         audio.parent.mkdir(parents=True)
         audio.write_bytes(b"x")
         self.pick(self.chosen())
-        self.show.assert_called_once_with(str(self.plan))
+        self.show.assert_called_once_with(
+            str(self.plan), str(speak.spoken_file(speak.spoken_base(self.plan, self.config), ".md")))
         self.player.assert_called_once_with(str(self.plan), audio, paused=False)
         self.start.assert_not_called()
 

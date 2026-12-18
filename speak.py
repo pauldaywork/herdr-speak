@@ -1282,7 +1282,7 @@ def worker_plan(path):
         return
 
     def show():
-        show_plan(str(source))
+        show_plan(str(source), str(LIVE_AUDIO.with_suffix(".md")))
         open_player(str(source), LIVE_AUDIO, paused=False)
 
     with preparing("the plan"):
@@ -1501,9 +1501,10 @@ def pick_plan():
     path = choice.split("\t", 1)[0]
     stop()
     source = Path(path).resolve()
-    audio = saved_audio(source, spoken_base(source, config))
+    base = spoken_base(source, config)
+    audio = saved_audio(source, base)
     if audio:
-        show_plan(path)
+        show_plan(path, str(spoken_file(base, ".md")))
         open_player(path, audio, paused=False)
     else:
         # The worker shows the plan and its player once the audio is ready.
@@ -1565,24 +1566,31 @@ def open_pane(entrypoint, direction, target, cwd, env, focus=False):
         return None
 
 
-def show_plan(path):
-    """Show the plan read-only beside the pane the key was pressed in.
+def show_plan(path, spoken=None):
+    """Show the plan read-only beside the pane the key was pressed in, its spoken text as a second tab.
 
-    A pane already showing this plan is kept; one showing another plan or a selection is
-    replaced, along with its captions and player.
+    spoken is the spoken rewrite's .md, left out when it doesn't exist. A pane
+    already showing this plan and this spoken file is kept, since its Spoken
+    tab reloads as the file changes; any other is replaced, along with its
+    captions and player.
     """
     panes = load_panes()
     close_pane(panes, "preparing")
+    if spoken and not Path(spoken).exists():
+        spoken = None
     shown = live_pane(panes, "plan")
-    if shown and shown["plan"] == path:
+    if shown and shown["plan"] == path and shown.get("spoken") == spoken:
         save_panes(panes)
         return
     close_pane(panes, "plan")
     close_pane(panes, "captions")
     close_pane(panes, "player")
-    pane = open_pane("plan-view", "right", os.environ.get("SPEAK_TARGET_PANE"), Path(path).parent, {"SPEAK_PLAN": path})
+    env = {"SPEAK_PLAN": path}
+    if spoken:
+        env["SPEAK_SPOKEN"] = spoken
+    pane = open_pane("plan-view", "right", os.environ.get("SPEAK_TARGET_PANE"), Path(path).parent, env)
     if pane:
-        panes["plan"] = {"pane": pane, "plan": path}
+        panes["plan"] = {"pane": pane, "plan": path, "spoken": spoken}
     save_panes(panes)
 
 
@@ -1779,7 +1787,7 @@ def run_preparing():
 
 
 def show_selection(base):
-    """Show a selection's original text, live captions and player in a column beside the key pane, the player on LIVE_AUDIO as it renders.
+    """Show a selection's original and spoken text as tabs, live captions and player in a column beside the key pane, the player on LIVE_AUDIO as it renders.
 
     They replace any plan or selection panes already open, taking the plan,
     captions and player roles, and a plan picked later replaces them.
@@ -1789,7 +1797,8 @@ def show_selection(base):
         close_pane(panes, role)
     base = Path(base)
     text = str(spoken_file(base, ".txt"))
-    view = open_pane("plan-view", "right", key_pane(), base.parent, {"SPEAK_PLAN": text})
+    view = open_pane("plan-view", "right", key_pane(), base.parent,
+                     {"SPEAK_PLAN": text, "SPEAK_SPOKEN": str(LIVE_AUDIO.with_suffix(".md"))})
     if view:
         panes["plan"] = {"pane": view, "plan": text}
     save_panes(panes)
