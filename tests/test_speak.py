@@ -775,6 +775,7 @@ class RenderLiveTest(unittest.TestCase):
         self.events.append("show")
         self.at_show = {
             "lyrics": (self.tmp / "live.lrc").read_text(),
+            "text": (self.tmp / "live.md").read_text(),
             "saved": sorted(p.name for p in self.base.parent.iterdir()),
         }
         self.heard = bytearray()
@@ -809,6 +810,13 @@ class RenderLiveTest(unittest.TestCase):
         saved = speak.spoken_file(self.base, ".lrc").read_text()
         self.assertEqual(saved, "[00:00.00]Block 1.\n[00:00.10]Block 2.\n[00:00.20]Block 3.\n")
         self.assertEqual((self.tmp / "live.lrc").read_text(), saved)
+
+    def test_the_live_text_grows_with_each_block_and_ends_as_the_saved_text(self):
+        self.render(3)
+        self.assertEqual(self.at_show["text"], "Block 1.\n\nBlock 2.\n")
+        saved = speak.spoken_file(self.base, ".md").read_text()
+        self.assertEqual(saved, "Block 1.\n\nBlock 2.\n\nBlock 3.\n")
+        self.assertEqual((self.tmp / "live.md").read_text(), saved)
 
     def test_a_text_shorter_than_the_head_start_opens_the_panes_when_it_ends(self):
         self.render(1)
@@ -849,6 +857,14 @@ class RenderLiveTest(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             speak.render("# Plan", dict(KOKORO), self.base, timeout=5, show=mock.Mock())
         self.assertEqual((self.tmp / "live.lrc").read_text(), "[00:00.00]Old.\n")
+
+    def test_a_render_that_fails_before_playing_leaves_the_old_live_text_alone(self):
+        (self.tmp / "live.md").write_text("Old.\n")
+        with mock.patch.multiple(speak, kokoro_speech=self.failing_speech(1),
+                                 rewrite_stream=lambda text, config, prompt, timeout: iter([])), \
+                self.assertRaises(RuntimeError):
+            speak.render("# Plan", dict(KOKORO), self.base, timeout=5, show=mock.Mock())
+        self.assertEqual((self.tmp / "live.md").read_text(), "Old.\n")
 
     def test_a_render_that_fails_before_playing_leaves_the_spinner_to_preparing(self):
         show = mock.Mock()

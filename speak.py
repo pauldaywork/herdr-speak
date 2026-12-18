@@ -1205,7 +1205,8 @@ def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=Fal
     With show, the speech also plays while it renders. Once HEAD_START_BLOCKS
     blocks are ready, or the text ends first, show() opens the panes on
     LIVE_AUDIO. Every block's PCM then goes to the player through that FIFO,
-    and the captions so far to the .lrc beside it. With keep_source, text
+    and the captions so far to the .lrc beside it. The spoken text so far goes
+    to the .md beside it, for the text pane's Spoken tab. With keep_source, text
     itself is saved as <base>.txt from the start. Raises when the rewrite or
     the TTS fails, and then saves nothing. A render cancelled or failed once it
     is playing closes its panes.
@@ -1214,18 +1215,20 @@ def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=Fal
     recording = Recording(base, source=text if keep_source else None)
     feed = Feed(LIVE_AUDIO) if show else None
     lyrics = LIVE_AUDIO.with_suffix(".lrc")
+    spoken = LIVE_AUDIO.with_suffix(".md")
     playing = False
 
-    def write_lyrics():
-        # Replaced whole, so the captions pane never reads half a file.
-        partial = lyrics.with_name(lyrics.name + ".part")
-        partial.write_text(lrc_text(recording.captions))
-        partial.replace(lyrics)
+    def write_live():
+        # Each replaced whole, so the captions and text panes never read half a file.
+        for path, text in ((lyrics, lrc_text(recording.captions)), (spoken, "\n\n".join(recording.parts) + "\n")):
+            partial = path.with_name(path.name + ".part")
+            partial.write_text(text)
+            partial.replace(path)
 
     def play():
         nonlocal playing
         playing = True
-        write_lyrics()  # not earlier: the previous run's captions pane still reads this file
+        write_live()  # not earlier: the previous run's panes still read these files
         show()
         feed.start()
 
@@ -1239,7 +1242,7 @@ def render(text, config, base, prompt=PLAN_PROMPT, timeout=None, keep_source=Fal
                 if len(recording.parts) == HEAD_START_BLOCKS:
                     play()
                 elif playing:
-                    write_lyrics()
+                    write_live()
         if not recording.parts:
             raise RuntimeError("the rewrite was empty")
         if feed and not playing:
