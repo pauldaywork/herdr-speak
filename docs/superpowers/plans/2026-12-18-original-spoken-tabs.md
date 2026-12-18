@@ -29,7 +29,7 @@ Commit `f72bb8e feat(speak): open the text pane through speak.py view, with a sp
 - `speak.py` — `view_command` (reload), `render` (write `live.md`), `worker_plan`, `pick_plan`, `show_plan`, `show_selection`.
 - `herdr-plugin.toml` — the `plan-view` pane's comment.
 - `tests/test_speak.py` — `ViewCommandTest`, `RenderLiveTest`, the worker_plan tests, the show-pane tests, the pick tests.
-- `README.md` — lines 11, 19, 21, 25.
+- `README.md` — lines 11, 19, 25.
 
 ---
 
@@ -239,14 +239,14 @@ git commit -m "feat(speak): keep the spoken text so far beside the live captions
 
 **Files:**
 - Modify: `speak.py` — `show_plan` (~line 1565), `show_selection` (~line 1776), `worker_plan`'s inner `show()` (~line 1281), `pick_plan` (~line 1500)
-- Modify: `README.md` lines 11, 19, 21, 25
+- Modify: `README.md` lines 11, 19, 25
 - Test: `tests/test_speak.py` — worker_plan tests (~lines 504, 527, 599), show-pane tests (~lines 1343, 1494), the pick test (~line 1850)
 
 **Interfaces:**
 - Consumes: `LIVE_AUDIO.with_suffix(".md")` written by `render` before `show()` (Task 2); `SPEAK_SPOKEN` read by `run_view` (commit `f72bb8e`), reloading as it grows (Task 1).
-- Produces: `speak.show_plan(path: str, spoken: str | None = None)`. `spoken` is the spoken text's path. It is dropped when the file doesn't exist, and with it the pane is never reused. `show_selection(base)` keeps its signature.
+- Produces: `speak.show_plan(path: str, spoken: str | None = None)`. `spoken` is the spoken text's path, dropped when the file doesn't exist. The panes entry for the text pane gains a `"spoken"` key (`None` when there is none), and an open pane is reused only when both its plan and its spoken path match. `show_selection(base)` keeps its signature.
 
-Why the pane is never reused when there is spoken text: the same plan may now have a different rewrite, or the live file may belong to a new render. Reopening is always correct, and it costs only the scroll position.
+Why reuse is safe: the Spoken tab reloads whenever its file changes (Task 1), so a reused pane showing the same path always shows the current text, and keeps its scroll position.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -267,14 +267,23 @@ In the show-pane test class (whose `setUp` patches `LIVE_AUDIO` to `self.tmp / "
         speak.show_plan("/work/plan.md", str(self.tmp / "gone.md"))
         self.assertNotIn("SPEAK_SPOKEN", self.calls("plugin")[0])
 
-    def test_a_rewritten_plan_reopens_its_pane_so_the_spoken_tab_is_fresh(self):
+    def test_the_same_plan_and_spoken_text_reuse_the_open_pane(self):
         spoken = self.tmp / "plan.md"
         spoken.write_text("Spoken.\n")
         speak.show_plan("/work/plan.md", str(spoken))
         speak.show_plan("/work/plan.md", str(spoken))
-        self.assertEqual(len(self.calls("plugin")), 2)
-        self.assertEqual(self.calls("pane close"), ["pane close p1"])
-        self.assertIn("SPEAK_SPOKEN", self.calls("plugin")[1])
+        self.assertEqual(len(self.calls("plugin")), 1)
+
+    def test_other_spoken_text_reopens_the_pane(self):
+        spoken, live = self.tmp / "plan.md", self.tmp / "live.md"
+        spoken.write_text("Saved.\n")
+        live.write_text("Live.\n")
+        speak.show_plan("/work/plan.md")
+        speak.show_plan("/work/plan.md", str(spoken))
+        speak.show_plan("/work/plan.md", str(live))
+        self.assertEqual(len(self.calls("plugin")), 3)
+        self.assertEqual(self.calls("pane close"), ["pane close p1", "pane close p2"])
+        self.assertIn(f"SPEAK_SPOKEN={live}", self.calls("plugin")[2])
 ```
 
 In `test_a_selection_opens_its_text_captions_and_player_in_a_column`, change the first expected line to:
@@ -284,6 +293,8 @@ In `test_a_selection_opens_its_text_captions_and_player_in_a_column`, change the
             f" --cwd {folder} --env SPEAK_PLAN={folder}/selection-1.txt"
             f" --env SPEAK_SPOKEN={self.tmp}/live.md --no-focus --target-pane w2",
 ```
+
+In `test_a_plan_with_captions_opens_them_between_the_plan_and_the_player`, the text pane's saved entry now has `"spoken": None`. Change `"plan": dict(entry, pane="p1"),` there to `"plan": dict(entry, pane="p1", spoken=None),`. The selection tests' entries are unchanged.
 
 In the worker_plan tests:
 
@@ -316,16 +327,16 @@ def show_plan(path, spoken=None):
     """Show the plan read-only beside the pane the key was pressed in, its spoken text as a second tab.
 
     spoken is the spoken rewrite's .md, left out when it doesn't exist. A pane
-    already showing this plan with no spoken text is kept; any other is
-    replaced, along with its captions and player.
+    already showing this plan and this spoken file is kept, since its Spoken
+    tab reloads as the file changes; any other is replaced, along with its
+    captions and player.
     """
     panes = load_panes()
     close_pane(panes, "preparing")
     if spoken and not Path(spoken).exists():
         spoken = None
     shown = live_pane(panes, "plan")
-    # The spoken text may be another render's since the pane opened.
-    if shown and shown["plan"] == path and not spoken:
+    if shown and shown["plan"] == path and shown.get("spoken") == spoken:
         save_panes(panes)
         return
     close_pane(panes, "plan")
@@ -336,11 +347,11 @@ def show_plan(path, spoken=None):
         env["SPEAK_SPOKEN"] = spoken
     pane = open_pane("plan-view", "right", os.environ.get("SPEAK_TARGET_PANE"), Path(path).parent, env)
     if pane:
-        panes["plan"] = {"pane": pane, "plan": path}
+        panes["plan"] = {"pane": pane, "plan": path, "spoken": spoken}
     save_panes(panes)
 ```
 
-In `show_selection`, replace the `open_pane("plan-view", ...)` line with:
+`show_selection` closes the plan pane every time, so it needs no `"spoken"` key. In `show_selection`, replace the `open_pane("plan-view", ...)` line with:
 
 ```python
     view = open_pane("plan-view", "right", key_pane(), base.parent,
@@ -401,11 +412,6 @@ Line 19:
   If the rewrite fails, or `rewrite` is off, the plan opens alone, without the tabs, and its text is read with the markdown removed, but nothing is saved.
   ```
 
-Line 21: replace `Picking the same plan again reuses its text pane and reopens the captions and player; picking another plan replaces them.` with
-```markdown
-Picking the same plan again reopens its text, captions and player; picking another plan replaces them.
-```
-
 Line 25:
 - Replace `the text you selected, read-only in \`nvim\` with markdown highlighting;` with
   ```markdown
@@ -413,7 +419,7 @@ Line 25:
   ```
 - Replace `Quit \`nvim\`, and press` with ``Quit `nvim` with `:qa`, and press``.
 
-Check it with `sed -n '11p;19p;21p;25p' README.md`.
+Check it with `sed -n '11p;19p;25p' README.md`. Line 21 ("Picking the same plan again reuses its text pane…") stays true: leave it.
 
 - [ ] **Step 6: Run the suite and commit**
 
