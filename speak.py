@@ -1665,6 +1665,7 @@ def view_command(plan, spoken):
     """nvim showing plan read-only as markdown, with spoken as a second tab when given.
 
     A selection's plan is a .txt, so filetype is set; the spoken .md is detected as markdown.
+    spoken grows while its speech renders, so nvim checks for changes every half second.
     """
     command = ["nvim", "-R", "-c", "set filetype=markdown"]
     if not spoken:
@@ -1673,6 +1674,7 @@ def view_command(plan, spoken):
         "-c", "set showtabline=2",
         "-c", f'let &tabline = "{VIEW_TABLINE}"',
         "-c", "nnoremap <Tab> gt",
+        "-c", "set autoread | call timer_start(500, {-> execute('silent! checktime')}, {'repeat': -1})",
         "-p", plan, spoken,
     ]
 

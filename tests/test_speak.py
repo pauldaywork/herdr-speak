@@ -1683,6 +1683,28 @@ class ViewCommandTest(unittest.TestCase):
                            capture_output=True, timeout=10, check=False)
             self.assertEqual(out.read_text().split(), ["2", "markdown", "1", "gt", "2", "markdown", "1"])
 
+    @unittest.skipUnless(shutil.which("nvim"), "nvim not installed")
+    def test_nvim_shows_the_spoken_text_as_it_grows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "sel.txt").write_text("# Picked\n")
+            spoken = folder / "live.md"
+            spoken.write_text("Block 1.\n")
+            out = folder / "out"
+            command = speak.view_command(str(folder / "sel.txt"), str(spoken))
+
+            def grow():
+                time.sleep(1)
+                partial = folder / "live.md.part"
+                partial.write_text("Block 1.\n\nBlock 2.\n")
+                partial.replace(spoken)  # replaced whole, as render does
+
+            threading.Thread(target=grow, daemon=True).start()
+            probe = f"tabnext | redir! > {out} | echo getline('$') &modified | redir END"
+            subprocess.run([command[0], "--headless", *command[1:-3], "-c", "sleep 2500m", "-c", probe,
+                            "-c", "qa!", *command[-3:]], capture_output=True, timeout=15, check=False)
+            self.assertEqual(out.read_text().split(), ["Block", "2.", "0"])
+
     def test_the_pane_becomes_nvim_with_both_files(self):
         with mock.patch.dict(os.environ, {"SPEAK_PLAN": "/s/sel.txt", "SPEAK_SPOKEN": "/s/sel.md"}), \
                 mock.patch.object(speak.os, "execvp") as execvp:

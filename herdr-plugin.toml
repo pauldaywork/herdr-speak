@@ -65,8 +65,9 @@ command = ["sh", "-c", "exec python3 \"$HERDR_PLUGIN_ROOT/speak.py\" paragraphs"
 
 # Opened to the right of the pane the key was pressed in, showing the picked plan,
 # or the text a selection started from, read-only while it is spoken. Both are
-# markdown, even a selection saved as .txt. When a spoken rewrite was saved, it
-# opens as a second tab: Original | Spoken, and Tab switches. Quit nvim to close it.
+# markdown, even a selection saved as .txt. When there is a spoken rewrite, it
+# opens as a second tab that fills in as the speech renders: Original | Spoken,
+# and Tab switches. Quit nvim with :qa to close it.
 [[panes]]
 id = "plan-view"
 title = "Speak: text · tab original/spoken"
